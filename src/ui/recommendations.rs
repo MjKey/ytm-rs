@@ -96,7 +96,7 @@ impl Recommendations {
         artists.retain(|a| {
             let n = norm(&a.name);
             let id_ok = a.id.as_deref().filter(|id| !id.is_empty()).is_none_or(|id| seen_ids.insert(id.to_owned()));
-            let name_ok = n.is_empty() || seen_names.insert(n);
+            let name_ok = n.is_empty() || seen_names.insert(n.clone());
             (!n.is_empty() || a.id.as_deref().is_some_and(|id| !id.is_empty())) && id_ok && name_ok
         });
 
