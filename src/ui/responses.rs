@@ -300,6 +300,7 @@ impl App {
                     self.request_home(None);
                 }
             }
+            Resp::NotInterested => {}
             Resp::Suggest { query, round, terms, mut hits } => {
                 if round == self.suggest_round && self.search_text.trim() == query {
                     // Explicit songs stay out while those are hidden. (Episodes come only
@@ -495,6 +496,7 @@ impl App {
                 if self.smart_seed.as_ref() == Some(&seed) {
                     self.smart_seed = None;
                     if self.smart_shuffle && self.current_id() == Some(seed.as_str()) {
+                        let tracks = self.recommendations.filter_tracks(tracks);
                         self.queue.mix_in(tracks);
                     }
                 }
@@ -515,6 +517,7 @@ impl App {
                     return;
                 }
                 let had = self.queue.entries.len();
+                let tracks = self.recommendations.filter_tracks(tracks);
                 self.queue.add_radio(&seed, tracks);
                 let grew = self.queue.entries.len() > had;
                 if std::mem::take(&mut self.ended) && grew {

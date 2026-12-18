@@ -165,6 +165,8 @@ pub enum Req {
     SaveToLibrary { target: Target, save: bool },
     /// Pin a Listen again item to the Speed dial (`pin`), or unpin it.
     SpeedDial { target: Target, pin: bool },
+    /// Send a cached "Not interested" feedback token for `video_id`.
+    NotInterested { video_id: String },
     Subscribe { channel_id: String, on: bool },
     SetCookie(String),
     Logout,
@@ -228,6 +230,7 @@ impl Req {
             Req::SaveToLibrary { save: false, .. } => crate::tr!("ui-remove-library"),
             Req::SpeedDial { pin: true, .. } => crate::tr!("widget-pin-speed-dial"),
             Req::SpeedDial { pin: false, .. } => crate::tr!("widget-unpin-speed-dial"),
+            Req::NotInterested { .. } => crate::tr!("ui-not-interested"),
             Req::Subscribe { .. } => crate::tr!("ui-subscribe"),
             Req::SetCookie(_) => crate::tr!("nav-sign-in"),
             Req::Logout => crate::tr!("settings-sign-out"),
@@ -237,7 +240,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. })
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(_) | Req::Lyrics(_) | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::NotInterested { .. })
     }
 }
 
@@ -632,6 +635,8 @@ pub enum Resp {
     SearchForgotten,
     /// A Speed dial pin taken (true) or removed (false).
     SpeedDialChanged { pinned: bool },
+    /// "Not interested" feedback finished (logged on failure).
+    NotInterested,
     Error(String),
     /// A request failed because YouTube Music can't be reached at all (no connection):
     /// one plain message for all of them, not each one's error (#353).
@@ -675,6 +680,7 @@ impl Resp {
                 | Resp::Subscribed { .. }
                 | Resp::Related { .. }
                 | Resp::SpeedDialChanged { .. }
+                | Resp::NotInterested
         )
     }
 
@@ -2007,6 +2013,12 @@ impl Backend {
                 Req::SpeedDial { target, pin } => {
                     ytm::set_speed_dial(api, &target, pin).await?;
                     Resp::SpeedDialChanged { pinned: pin }
+                }
+                Req::NotInterested { video_id } => {
+                    if let Err(e) = ytm::send_not_interested(api, &video_id).await {
+                        log::warn!("not interested feedback {video_id}: {e:#}");
+                    }
+                    Resp::NotInterested
                 }
                 Req::Subscribe { channel_id, on } => {
                     let result = ytm::set_subscribed(api, &channel_id, on).await;

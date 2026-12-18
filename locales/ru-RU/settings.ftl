@@ -602,3 +602,7 @@ settings-downloads-and-counting = { $count ->
    *[other] Уже { $shown } скачивания
 }
 settings-counting-downloads = Подсчёт загрузок…
+settings-hidden-recommendations = Скрытые рекомендации
+settings-hidden-recommendations-none = Нет скрытых треков или исполнителей
+settings-hidden-recommendations-show = Показывать
+settings-hidden-recommendations-clear = Очистить всё

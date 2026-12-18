@@ -164,6 +164,7 @@ impl App {
     /// Mirror playback to a Stream Deck plugin, and keep the socket open only while the
     /// setting is on. Cheap every frame: clients are told only when the snapshot changes.
     pub(super) fn sync_remote(&mut self, ctx: &egui::Context) {
+        self.sync_local_api(ctx);
         if !self.remote_enabled {
             if self.remote.is_running() {
                 self.remote.stop();
@@ -196,6 +197,134 @@ impl App {
         // The window may be hidden, and nothing else would move the position along.
         if self.playing() {
             ctx.request_repaint_after(Duration::from_secs(1));
+        }
+    }
+
+    fn sync_local_api(&mut self, ctx: &egui::Context) {
+        let wake = ctx.clone();
+        self.local_api.ensure_started(move || wake.request_repaint());
+        while let Ok(req) = self.local_api.try_recv() {
+            let resp = self.handle_local_api(req.endpoint);
+            let _ = req.reply.send(resp);
+        }
+    }
+
+    fn handle_local_api(&mut self, endpoint: crate::local_api::Endpoint) -> crate::local_api::LocalResponse {
+        use crate::local_api::{Endpoint, LocalResponse};
+        let track_json = |t: &crate::model::Track| {
+            serde_json::json!({
+                "id": t.id,
+                "title": t.title,
+                "artist": t.artist_line(),
+            })
+        };
+        match endpoint {
+            Endpoint::Status => {
+                let track = self.playing_track().cloned();
+                let disliked = track.as_ref().is_some_and(|t| self.ratings.get(&t.id) == Some(crate::ytm::SongRating::Dislike));
+                LocalResponse::ok(serde_json::json!({
+                    "ok": true,
+                    "playing": self.playing(),
+                    "liked": self.heard_liked(),
+                    "disliked": disliked,
+                    "track": track.as_ref().map(track_json),
+                }))
+            }
+            Endpoint::Like => {
+                let Some(track) = self.playing_track().cloned() else {
+                    return LocalResponse::err(404, "no track playing");
+                };
+                if !self.logged_in {
+                    return LocalResponse::err(401, "not signed in");
+                }
+                if !self.heard_liked()
+                    && let Some(action) = self.heard_like_action(true)
+                {
+                    self.apply(action);
+                }
+                LocalResponse::ok(serde_json::json!({
+                    "ok": true,
+                    "action": "like",
+                    "liked": true,
+                    "track": track_json(&track),
+                }))
+            }
+            Endpoint::Dislike => {
+                let Some(track) = self.playing_track().cloned() else {
+                    return LocalResponse::err(404, "no track playing");
+                };
+                if !self.logged_in {
+                    return LocalResponse::err(401, "not signed in");
+                }
+                let id = track.id.clone();
+                self.rating(|r| r == id);
+                self.ratings.confirm(&id, crate::ytm::SongRating::Dislike);
+                self.set_liked(std::slice::from_ref(&track), false);
+                self.backend.request(backend::Req::Dislike { video_id: id, skip_generation: None });
+                if self.rating_settings.dislike_notices {
+                    self.toast(crate::tr!("status-disliked"));
+                }
+                let skipped = !self.jam.guest();
+                if skipped {
+                    self.next();
+                }
+                LocalResponse::ok(serde_json::json!({
+                    "ok": true,
+                    "action": "dislike",
+                    "skipped": skipped,
+                    "track": track_json(&track),
+                }))
+            }
+            Endpoint::HideArtist => {
+                let Some(track) = self.playing_track().cloned() else {
+                    return LocalResponse::err(404, "no track playing");
+                };
+                let mut hidden_artists = Vec::new();
+                for artist in &track.artists {
+                    if !artist.name.trim().is_empty() || artist.id.as_deref().is_some_and(|id| !id.is_empty()) {
+                        self.recommendations.set_artist_hidden(artist, true);
+                        hidden_artists.push(artist.name.clone());
+                    }
+                }
+                let recs = &self.recommendations;
+                self.queue.drop_upcoming_matching(|t| recs.hides_track(t));
+                if !hidden_artists.is_empty() {
+                    let names = hidden_artists.join(", ");
+                    self.toast(crate::tr!("status-artist-recs-hidden", artist = names.as_str()));
+                }
+                let skipped = !self.jam.guest();
+                if skipped {
+                    self.next();
+                }
+                LocalResponse::ok(serde_json::json!({
+                    "ok": true,
+                    "action": "hide_artist",
+                    "skipped": skipped,
+                    "artists": hidden_artists,
+                    "track": track_json(&track),
+                }))
+            }
+            Endpoint::NotInterested => {
+                let Some(track) = self.playing_track().cloned() else {
+                    return LocalResponse::err(404, "no track playing");
+                };
+                self.recommendations.set_not_interested(&track, true);
+                if self.logged_in {
+                    self.backend.request(backend::Req::NotInterested { video_id: track.id.clone() });
+                }
+                self.queue.drop_upcoming_matching(|t| t.id == track.id);
+                self.toast(crate::tr!("status-not-interested"));
+                let skipped = !self.jam.guest();
+                if skipped {
+                    self.next();
+                }
+                LocalResponse::ok(serde_json::json!({
+                    "ok": true,
+                    "action": "not_interested",
+                    "skipped": skipped,
+                    "track": track_json(&track),
+                }))
+            }
         }
     }
 

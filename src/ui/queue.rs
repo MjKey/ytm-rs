@@ -782,6 +782,22 @@ impl Queue {
         });
     }
 
+    /// Remove upcoming non-jam entries matching `pred`, keeping the current and
+    /// already-played entries intact.
+    pub fn drop_upcoming_matching(&mut self, mut pred: impl FnMut(&Track) -> bool) {
+        let Some(cur) = self.index else { return };
+        let before = self.entries.len();
+        let mut i = 0;
+        self.entries.retain(|e| {
+            let idx = i;
+            i += 1;
+            idx <= cur || e.jam.is_some() || !pred(&e.track)
+        });
+        if self.entries.len() != before {
+            self.sel.clear();
+        }
+    }
+
     /// Radio songs for `seed` join the end, without the seed or songs already queued.
     /// Returns whether the song playing was the last one.
     pub fn add_radio(&mut self, seed: &str, tracks: Vec<Track>) -> bool {

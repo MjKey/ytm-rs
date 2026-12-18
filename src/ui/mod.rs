@@ -34,6 +34,7 @@ mod playback;
 mod pointer_hide;
 mod queue;
 mod ratings;
+mod recommendations;
 mod responses;
 mod resume;
 mod row_drag;
@@ -297,6 +298,10 @@ pub enum Action {
     Dislike(Track),
     RemoveLike(Track),
     RemoveDislike(String),
+    /// Mark a track as "Not interested" (true) or restore it (false) in recommendations.
+    NotInterested(Track, bool),
+    /// Hide (true) or show (false) recommendations featuring an artist.
+    HideArtistRecs(crate::model::Link, bool),
     Share(Target),
     /// Keep a playlist at the top of the sidebar and Library › Playlists (true), or not.
     Pin(String, bool),
@@ -498,6 +503,8 @@ pub struct App {
     /// Local WebSocket for a Stream Deck plugin. Off until Connections enables it.
     remote: crate::remote::Remote,
     remote_enabled: bool,
+    /// Local HTTP control API on 127.0.0.1:7947.
+    local_api: crate::local_api::LocalApi,
     /// The Last.fm account scrobbles go to; a sign-in in progress and its outcome.
     lastfm_user: Option<String>,
     lastfm_busy: Arc<AtomicBool>,
@@ -1083,6 +1090,7 @@ pub struct App {
     youtube_links: bool,
     /// Home sections hidden from their ⋮ menu, by their title as shown.
     hidden_home: Vec<String>,
+    pub(super) recommendations: recommendations::Recommendations,
     share_pending: Option<String>,
     smoke: Option<String>,
     /// The one part of egui's memory that's saved (see `save`).
@@ -1199,6 +1207,7 @@ impl App {
             artist_pics: HashMap::new(),
             remote: crate::remote::Remote::new(),
             remote_enabled,
+            local_api: crate::local_api::LocalApi::new(),
             lastfm_user: crate::lastfm::user(),
             lastfm_busy: Default::default(),
             lastfm_result: Default::default(),
@@ -1544,6 +1553,7 @@ impl App {
             download_confirmations: Default::default(),
             youtube_links: get("youtube_links").is_some_and(|v| v == "1"),
             hidden_home: get("hidden_home_sections").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default(),
+            recommendations: recommendations::Recommendations::load(get("not_interested_tracks"), get("hidden_artists")),
             share_pending: None,
             smoke: None,
             zoom: 1.0,
@@ -2527,6 +2537,7 @@ impl eframe::App for App {
             return;
         }
         // Now playing all the way up paints over all of it, under the player bar too.
+        recommendations::publish(&ctx, self.recommendations.snapshot());
         if np >= 1.0 {
             // Not drawn, but now playing's own backdrop runs on the same clock.
             shell::background_clock(self, now);
@@ -2946,6 +2957,8 @@ impl eframe::App for App {
         storage.set_string("sidebar_collapsed", b(self.sidebar_collapsed));
         storage.set_string("youtube_links", b(self.youtube_links));
         storage.set_string("hidden_home_sections", serde_json::to_string(&self.hidden_home).unwrap_or_default());
+        storage.set_string("not_interested_tracks", self.recommendations.tracks_json());
+        storage.set_string("hidden_artists", self.recommendations.artists_json());
         // Pretend versions (dev hook) mustn't decide the real "what's new".
         if std::env::var_os("YTM_UPDATE_AS").is_none() {
             storage.set_string("last_version", crate::update::current_version());

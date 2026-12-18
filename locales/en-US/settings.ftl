@@ -425,6 +425,10 @@ settings-youtube-links-desc = Copied and shared links point at youtube.com inste
 settings-hidden-home = Hidden on Home
 settings-hidden-home-none = Nothing is hidden. To hide a section on Home, use the ⋮ next to its title.
 settings-hidden-home-show = Show
+settings-hidden-recommendations = Hidden recommendations
+settings-hidden-recommendations-none = No hidden tracks or artists
+settings-hidden-recommendations-show = Show
+settings-hidden-recommendations-clear = Clear all
 
 ## Window
 

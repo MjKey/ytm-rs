@@ -51,6 +51,7 @@ mod notify;
 mod open;
 mod opus;
 mod preset;
+mod local_api;
 mod recognize;
 mod remote;
 mod shader;
