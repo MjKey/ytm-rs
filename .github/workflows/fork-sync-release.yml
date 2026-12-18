@@ -1,0 +1,485 @@
+name: Fork Sync & Release
+
+# Periodically checks grapedjuice/ytm-rs for new releases or pre-releases, merges
+# the upstream tag into MjKey/ytm-rs keeping the fork patch, verifies tests/clippy,
+# builds installers/portables, and publishes the patched release on MjKey/ytm-rs.
+on:
+  schedule:
+    - cron: "17 */2 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Specific upstream tag to sync and release (leave empty for newest missing)"
+        required: false
+        type: string
+      force:
+        description: "Rebuild and republish even if the release already exists"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: fork-sync-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.pick.outputs.skip }}
+      tag: ${{ steps.pick.outputs.tag }}
+      version: ${{ steps.pick.outputs.version }}
+      prerelease: ${{ steps.pick.outputs.prerelease }}
+      upstream_title: ${{ steps.pick.outputs.upstream_title }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force == true }}
+        run: |
+          set -euo pipefail
+          upstream_json=$(gh api "repos/grapedjuice/ytm-rs/releases?per_page=15")
+          fork_json=$(gh api "repos/${GH_REPO}/releases?per_page=30")
+
+          if [ -n "$INPUT_TAG" ]; then
+            rel=$(echo "$upstream_json" | jq -c --arg t "$INPUT_TAG" '.[] | select(.tag_name == $t and .draft == false)' | head -n1 || true)
+            if [ -z "$rel" ]; then
+              rel=$(gh api "repos/grapedjuice/ytm-rs/releases/tags/${INPUT_TAG}" 2>/dev/null || true)
+            fi
+            if [ -z "$rel" ] || [ "$(echo "$rel" | jq -r '.draft // true')" = "true" ]; then
+              echo "Upstream release '$INPUT_TAG' not found or is a draft." >&2
+              exit 1
+            fi
+            exists=$(echo "$fork_json" | jq -r --arg t "$INPUT_TAG" '[.[] | select(.tag_name == $t)] | length')
+            if [ "$exists" -gt 0 ] && [ "$FORCE" != "true" ]; then
+              echo "Release $INPUT_TAG already exists on ${GH_REPO} (set force=true to rebuild)."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            fork_tags=$(echo "$fork_json" | jq -c '[.[].tag_name]')
+            if [ "$FORCE" = "true" ]; then
+              rel=$(echo "$upstream_json" | jq -c '[.[] | select(.draft == false)] | sort_by(.published_at // .created_at) | reverse | .[0] // empty')
+            else
+              rel=$(echo "$upstream_json" | jq -c --argjson have "$fork_tags" \
+                '[.[] | select(.draft == false)] | sort_by(.published_at // .created_at) | reverse | .[0:5] | .[] | select(.tag_name as $t | ($have | index($t)) == null)' \
+                | head -n1 || true)
+            fi
+            if [ -z "$rel" ]; then
+              echo "No new upstream releases or pre-releases to sync."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          tag=$(echo "$rel" | jq -r '.tag_name')
+          prerelease=$(echo "$rel" | jq -r '.prerelease')
+          title=$(echo "$rel" | jq -r '.name // .tag_name')
+          version="${tag#v}"
+          echo "Selected upstream release: tag=$tag version=$version prerelease=$prerelease"
+          {
+            echo "skip=false"
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+            echo "upstream_title=$title"
+          } >> "$GITHUB_OUTPUT"
+
+  sync:
+    needs: check
+    if: needs.check.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      build_sha: ${{ steps.merge.outputs.build_sha }}
+      temp_branch: ${{ steps.merge.outputs.temp_branch }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/grapedjuice/ytm-rs.git
+          git fetch upstream main --tags --force
+
+          tag_commit=$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}")
+          temp_branch=""
+
+          if git merge-base --is-ancestor "$tag_commit" HEAD; then
+            upstream_in_head=$(git merge-base HEAD upstream/main || true)
+            ahead_of_tag=0
+            if [ -n "$upstream_in_head" ]; then
+              ahead_of_tag=$(git rev-list --count "${tag_commit}..${upstream_in_head}")
+            fi
+
+            if [ "$ahead_of_tag" -eq 0 ]; then
+              echo "$TAG is already merged into main."
+              build_sha=$(git rev-parse HEAD)
+            else
+              echo "main is ahead of $TAG; building temporary branch with fork commits over $TAG."
+              temp_branch="build/${TAG}"
+              git checkout -B "$temp_branch" "$tag_commit"
+              fork_commits=$(git rev-list --reverse --no-merges "${upstream_in_head}..main")
+              if [ -n "$fork_commits" ]; then
+                git cherry-pick $fork_commits
+              fi
+              git push origin "HEAD:refs/heads/${temp_branch}" --force
+              build_sha=$(git rev-parse HEAD)
+            fi
+          else
+            echo "Merging upstream tag $TAG ($tag_commit) into main..."
+            if git merge --no-edit "$tag_commit"; then
+              git push origin main
+              build_sha=$(git rev-parse HEAD)
+            else
+              conflicts=$(git diff --name-only --diff-filter=U || true)
+              status=$(git status --short || true)
+              git merge --abort || true
+
+              issue_title="Sync conflict on ${TAG}"
+              body=$(cat <<EOF
+          Automated merge of upstream tag \`${TAG}\` from \`grapedjuice/ytm-rs\` into \`${GH_REPO}\` failed due to merge conflicts.
+
+          ### Conflicted files
+          \`\`\`
+          ${conflicts}
+          \`\`\`
+
+          ### Git status
+          \`\`\`
+          ${status}
+          \`\`\`
+
+          Please resolve the conflict locally:
+          \`\`\`bash
+          git fetch upstream --tags
+          git merge ${TAG}
+          # resolve conflicts, test, commit, and push main
+          \`\`\`
+          EOF
+          )
+              existing=$(gh issue list --repo "$GH_REPO" --state open --search "\"${issue_title}\" in:title" --json number --jq '.[0].number // empty')
+              if [ -n "$existing" ]; then
+                gh issue comment "$existing" --repo "$GH_REPO" --body "$body"
+              else
+                gh issue create --repo "$GH_REPO" --title "$issue_title" --body "$body"
+              fi
+              exit 1
+            fi
+          fi
+
+          echo "build_sha=$build_sha" >> "$GITHUB_OUTPUT"
+          echo "temp_branch=$temp_branch" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: [check, sync]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.sync.outputs.build_sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev libdbus-1-dev
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  windows:
+    needs: [check, sync, test]
+    runs-on: windows-latest
+    continue-on-error: ${{ matrix.name != 'x64' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x64
+            target: ""
+            bin: target\release
+            iscc: ""
+            suffix: ""
+          - name: arm64
+            target: aarch64-pc-windows-msvc
+            bin: target\aarch64-pc-windows-msvc\release
+            iscc: /DArm64
+            suffix: -arm64
+    name: windows (${{ matrix.name }})
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      YTM_VERSION: ${{ needs.check.outputs.version }}
+      YTM_LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+      YTM_LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.sync.outputs.build_sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Build
+        run: cargo build --release --locked ${{ matrix.target && format('--target {0}', matrix.target) }}
+
+      - name: Install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: Build installer
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q ${{ matrix.iscc }} "/DAppVersion=$env:VERSION" installer\ytm-rs.iss
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Build portable zip
+        run: |
+          $out = "installer\Output\portable${{ matrix.suffix }}"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Copy-Item "${{ matrix.bin }}\ytm-rs.exe", installer\portable.txt, README.md, LICENSE $out
+          & "$env:SystemRoot\System32\tar.exe" -a -c -f "installer\Output\ytm-rs-portable-$env:VERSION${{ matrix.suffix }}.zip" -C $out ytm-rs.exe portable.txt README.md LICENSE
+          if ($LASTEXITCODE) { exit 1 }
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: windows-${{ matrix.name }}
+          path: |
+            installer/Output/ytm-rs-setup-${{ env.VERSION }}${{ matrix.suffix }}.exe
+            installer/Output/ytm-rs-portable-${{ env.VERSION }}${{ matrix.suffix }}.zip
+          if-no-files-found: error
+
+  linux:
+    needs: [check, sync, test]
+    runs-on: ubuntu-22.04
+    continue-on-error: true
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      YTM_VERSION: ${{ needs.check.outputs.version }}
+      YTM_LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+      YTM_LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.sync.outputs.build_sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libgtk-3-dev libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev libdbus-1-dev dpkg-dev
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Build tarballs
+        run: |
+          dir="ytm-rs-$VERSION-linux-x86_64"
+          mkdir -p "out/$dir"
+          cp target/release/ytm-rs linux/install.sh linux/ytm-rs.desktop README.md LICENSE linux/LICENSE-openssl.txt "out/$dir/"
+          cp assets/icon/icon.png "out/$dir/ytm-rs.png"
+          chmod 755 "out/$dir/ytm-rs" "out/$dir/install.sh"
+          tar -czf "out/$dir.tar.gz" -C out "$dir"
+          dir="ytm-rs-portable-$VERSION-linux-x86_64"
+          mkdir -p "out/$dir"
+          cp target/release/ytm-rs linux/portable.txt README.md LICENSE linux/LICENSE-openssl.txt "out/$dir/"
+          chmod 755 "out/$dir/ytm-rs"
+          tar -czf "out/$dir.tar.gz" -C out "$dir"
+
+      - name: Build the .deb
+        run: sh linux/deb.sh target/release/ytm-rs "$VERSION" out
+
+      - name: Build the AppImage
+        continue-on-error: true
+        env:
+          RUNTIME_TAG: "20251108"
+        run: |
+          mkdir -p tools
+          get() { curl -fsSL --retry 3 --connect-timeout 30 --max-time 300 -o "$1" "$2"; }
+          get tools/appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          get tools/runtime https://github.com/AppImage/type2-runtime/releases/download/$RUNTIME_TAG/runtime-x86_64
+          get tools/runtime.LICENSE https://raw.githubusercontent.com/AppImage/type2-runtime/$RUNTIME_TAG/LICENSE
+          printf '%s  %s\n' \
+            ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0 tools/appimagetool \
+            2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d tools/runtime \
+            aa154fc9070614bbe7921f89db11efd1dba7a1f3a41685958110e2230f9c0ca1 tools/runtime.LICENSE | sha256sum -c
+          chmod 755 tools/appimagetool
+          APPIMAGETOOL=$PWD/tools/appimagetool APPIMAGE_RUNTIME=$PWD/tools/runtime APPIMAGE_RUNTIME_LICENSE=$PWD/tools/runtime.LICENSE APPIMAGE_RUNTIME_TAG=$RUNTIME_TAG \
+            sh linux/appimage.sh target/release/ytm-rs "$VERSION" out
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: linux
+          path: |
+            out/ytm-rs-${{ env.VERSION }}-linux-x86_64.tar.gz
+            out/ytm-rs-portable-${{ env.VERSION }}-linux-x86_64.tar.gz
+            out/ytm-rs_*_amd64.deb
+            out/ytm-rs-${{ env.VERSION }}-linux-x86_64.AppImage
+          if-no-files-found: error
+
+  macos:
+    needs: [check, sync, test]
+    runs-on: macos-latest
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, x86_64]
+    name: macos (${{ matrix.arch }})
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      VERSION: ${{ needs.check.outputs.version }}
+      YTM_VERSION: ${{ needs.check.outputs.version }}
+      YTM_LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+      YTM_LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.sync.outputs.build_sha }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.arch }}-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.arch }}-apple-darwin
+
+      - name: Build installer and portable zip
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          bin="target/$ARCH-apple-darwin/release/ytm-rs"
+          stage="out/dmg-$ARCH"
+          dmg="out/ytm-rs-setup-$VERSION-macos-$ARCH.dmg"
+          mkdir -p "$stage"
+          sh macos/bundle.sh "$bin" "$VERSION" "$stage"
+          ln -s /Applications "$stage/Applications"
+          for try in 1 2 3; do
+            hdiutil create -volname "YT Music" -srcfolder "$stage" -ov -format UDZO "$dmg" && break
+            sleep 10
+          done
+          [ -f "$dmg" ]
+          dir="ytm-rs-portable-$VERSION-macos-$ARCH"
+          mkdir -p "out/$dir"
+          sh macos/bundle.sh "$bin" "$VERSION" "out/$dir" portable
+          cp README.md LICENSE "out/$dir/"
+          ditto -c -k --norsrc --keepParent "out/$dir" "out/$dir.zip"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: macos-${{ matrix.arch }}
+          path: |
+            out/ytm-rs-setup-${{ env.VERSION }}-macos-${{ matrix.arch }}.dmg
+            out/ytm-rs-portable-${{ env.VERSION }}-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [check, sync, test, windows, linux, macos]
+    if: ${{ !cancelled() && needs.test.result == 'success' && needs.windows.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.sync.outputs.build_sha }}
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v5
+        with:
+          path: files
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.check.outputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+          UPSTREAM_TITLE: ${{ needs.check.outputs.upstream_title }}
+          BUILD_SHA: ${{ needs.sync.outputs.build_sha }}
+          TEMP_BRANCH: ${{ needs.sync.outputs.temp_branch }}
+        run: |
+          set -euo pipefail
+          ls -lh files
+          compgen -G "files/ytm-rs-setup-*.exe" >/dev/null
+
+          git tag -f "$TAG" "$BUILD_SHA"
+          git push origin "refs/tags/${TAG}" --force
+
+          upstream_body=$(gh release view "$TAG" -R grapedjuice/ytm-rs --json body --jq '.body // ""' || true)
+          {
+            echo "Patched fork build of [grapedjuice/ytm-rs ${TAG}](https://github.com/grapedjuice/ytm-rs/releases/tag/${TAG})."
+            echo
+            echo "**Fork additions:**"
+            echo "- Track 3-dots menu: **Not interested** (\"Не интересует\") & **Hide recommendations with this artist** (\"Скрыть рекомендации с исполнителем\")."
+            echo "- Self-updating builds pointing to \`MjKey/ytm-rs\` releases."
+            if [ -n "$upstream_body" ]; then
+              echo
+              echo "---"
+              echo
+              printf '%s\n' "$upstream_body"
+            fi
+          } > notes.md
+
+          title="${UPSTREAM_TITLE:-ytm-rs ${VERSION}}"
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" files/* --repo "$GH_REPO" --clobber
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --repo "$GH_REPO" --title "$title" --notes-file notes.md --draft=false --prerelease=true
+            else
+              gh release edit "$TAG" --repo "$GH_REPO" --title "$title" --notes-file notes.md --draft=false --prerelease=false --latest=true
+            fi
+          else
+            gh release create "$TAG" files/* --repo "$GH_REPO" --draft --prerelease="$PRERELEASE" --target "$BUILD_SHA" --title "$title" --notes-file notes.md
+            if [ "$PRERELEASE" = "true" ]; then
+              gh release edit "$TAG" --repo "$GH_REPO" --draft=false --prerelease=true
+            else
+              gh release edit "$TAG" --repo "$GH_REPO" --draft=false --prerelease=false --latest=true
+            fi
+          fi
+
+          # Keep the newest 7 nightly pre-releases, matching upstream.
+          gh release list --repo "$GH_REPO" --limit 200 --json tagName,isPrerelease,createdAt \
+            --jq '[.[] | select(.isPrerelease and (.tagName | test("-nightly\\.")))] | sort_by(.createdAt) | reverse | .[7:] | .[].tagName' |
+          while read -r old_tag; do
+            [ -n "$old_tag" ] || continue
+            echo "Removing old nightly $old_tag"
+            gh release delete "$old_tag" --repo "$GH_REPO" --yes --cleanup-tag || true
+          done
+
+          if [ -n "$TEMP_BRANCH" ]; then
+            git push origin ":refs/heads/${TEMP_BRANCH}" || true
+          fi
