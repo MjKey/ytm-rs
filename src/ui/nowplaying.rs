@@ -2572,6 +2572,8 @@ fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics:
             sleep_row(app, ui);
             menu_divider(ui);
         }
+        super::recommendations::menu_items(ui, track, &mut app.actions);
+        menu_divider(ui);
         widgets::song_actions_rest(ui, track, None, None, &mut app.actions);
     });
     open
