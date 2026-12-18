@@ -1,15 +1,16 @@
 name: Fork Sync & Release
 
-# Periodically checks grapedjuice/ytm-rs for new releases or pre-releases, merges
-# the upstream tag into MjKey/ytm-rs keeping the fork patch, builds Windows x64
-# installer and portable zip, and publishes the patched release on MjKey/ytm-rs.
+# Periodically checks grapedjuice/ytm-rs for BOTH the latest stable release (tracked on
+# branch `stable`) and the latest pre-release (tracked on branch `main`), merges new
+# upstream tags keeping the fork patches, builds Windows x64 installers/portables, and
+# publishes both patched releases on MjKey/ytm-rs.
 on:
   schedule:
     - cron: "17 */2 * * *"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Specific upstream tag to sync and release (leave empty for newest missing)"
+        description: "Specific upstream tag to sync and release (leave empty for latest stable + latest pre-release)"
         required: false
         type: string
       force:
@@ -31,10 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       skip: ${{ steps.pick.outputs.skip }}
-      tag: ${{ steps.pick.outputs.tag }}
-      version: ${{ steps.pick.outputs.version }}
-      prerelease: ${{ steps.pick.outputs.prerelease }}
-      upstream_title: ${{ steps.pick.outputs.upstream_title }}
+      targets: ${{ steps.pick.outputs.targets }}
     steps:
       - id: pick
         env:
@@ -44,8 +42,9 @@ jobs:
           FORCE: ${{ inputs.force == true }}
         run: |
           set -euo pipefail
-          upstream_json=$(gh api "repos/grapedjuice/ytm-rs/releases?per_page=15")
+          upstream_json=$(gh api "repos/grapedjuice/ytm-rs/releases?per_page=30")
           fork_json=$(gh api "repos/${GH_REPO}/releases?per_page=30")
+          fork_tags=$(echo "$fork_json" | jq -c '[.[].tag_name]')
 
           if [ -n "$INPUT_TAG" ]; then
             rel=$(echo "$upstream_json" | jq -c --arg t "$INPUT_TAG" '.[] | select(.tag_name == $t and .draft == false)' | head -n1 || true)
@@ -60,44 +59,59 @@ jobs:
             if [ "$exists" -gt 0 ] && [ "$FORCE" != "true" ]; then
               echo "Release $INPUT_TAG already exists on ${GH_REPO} (set force=true to rebuild)."
               echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "targets=[]" >> "$GITHUB_OUTPUT"
               exit 0
             fi
+            targets=$(echo "$rel" | jq -c '[{
+              tag: .tag_name,
+              version: (.tag_name | ltrimstr("v")),
+              prerelease: .prerelease,
+              upstream_title: (.name // .tag_name),
+              branch: (if .prerelease then "main" else "stable" end)
+            }]')
           else
-            fork_tags=$(echo "$fork_json" | jq -c '[.[].tag_name]')
+            candidates=$(echo "$upstream_json" | jq -c '
+              [.[] | select(.draft == false)] as $all |
+              (
+                ($all | map(select(.prerelease == false)) | sort_by(.published_at // .created_at) | reverse | .[0] // null),
+                ($all | map(select(.prerelease == true))  | sort_by(.published_at // .created_at) | reverse | .[0] // null)
+              )
+              | select(. != null)
+              | {
+                  tag: .tag_name,
+                  version: (.tag_name | ltrimstr("v")),
+                  prerelease: .prerelease,
+                  upstream_title: (.name // .tag_name),
+                  branch: (if .prerelease then "main" else "stable" end)
+                }
+            ' | jq -sc '.')
+
             if [ "$FORCE" = "true" ]; then
-              rel=$(echo "$upstream_json" | jq -c '[.[] | select(.draft == false)] | sort_by(.published_at // .created_at) | reverse | .[0] // empty')
+              targets="$candidates"
             else
-              rel=$(echo "$upstream_json" | jq -c --argjson have "$fork_tags" \
-                '[.[] | select(.draft == false)] | sort_by(.published_at // .created_at) | reverse | .[0:5] | .[] | select(.tag_name as $t | ($have | index($t)) == null)' \
-                | head -n1 || true)
-            fi
-            if [ -z "$rel" ]; then
-              echo "No new upstream releases or pre-releases to sync."
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
+              targets=$(echo "$candidates" | jq -c --argjson have "$fork_tags" \
+                '[.[] | select(.tag as $t | ($have | index($t)) == null)]')
             fi
           fi
 
-          tag=$(echo "$rel" | jq -r '.tag_name')
-          prerelease=$(echo "$rel" | jq -r '.prerelease')
-          title=$(echo "$rel" | jq -r '.name // .tag_name')
-          version="${tag#v}"
-          echo "Selected upstream release: tag=$tag version=$version prerelease=$prerelease"
-          {
-            echo "skip=false"
-            echo "tag=$tag"
-            echo "version=$version"
-            echo "prerelease=$prerelease"
-            echo "upstream_title=$title"
-          } >> "$GITHUB_OUTPUT"
+          count=$(echo "$targets" | jq 'length')
+          if [ "$count" -eq 0 ]; then
+            echo "Both latest stable release and latest pre-release are already synced."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "targets=[]" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Selected targets: $targets"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
 
   sync:
     needs: check
     if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
     outputs:
-      build_sha: ${{ steps.merge.outputs.build_sha }}
-      temp_branch: ${{ steps.merge.outputs.temp_branch }}
+      builds: ${{ steps.merge.outputs.builds }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -108,52 +122,44 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.check.outputs.tag }}
+          TARGETS: ${{ needs.check.outputs.targets }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
+          git fetch origin +refs/heads/*:refs/remotes/origin/* --prune
           git remote add upstream https://github.com/grapedjuice/ytm-rs.git
-          git fetch upstream main --tags --force
+          git fetch upstream --tags --force
 
-          tag_commit=$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}")
-          temp_branch=""
+          builds="[]"
+          while read -r item; do
+            [ -n "$item" ] || continue
+            tag=$(echo "$item" | jq -r '.tag')
+            branch=$(echo "$item" | jq -r '.branch')
 
-          if git merge-base --is-ancestor "$tag_commit" HEAD; then
-            upstream_in_head=$(git merge-base HEAD upstream/main || true)
-            ahead_of_tag=0
-            if [ -n "$upstream_in_head" ]; then
-              ahead_of_tag=$(git rev-list --count "${tag_commit}..${upstream_in_head}")
+            if ! git show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
+              echo "Target branch origin/${branch} does not exist." >&2
+              exit 1
             fi
 
-            if [ "$ahead_of_tag" -eq 0 ]; then
-              echo "$TAG is already merged into main."
-              build_sha=$(git rev-parse HEAD)
-            else
-              echo "main is ahead of $TAG; building temporary branch with fork commits over $TAG."
-              temp_branch="build/${TAG}"
-              git checkout -B "$temp_branch" "$tag_commit"
-              fork_commits=$(git rev-list --reverse --no-merges "${upstream_in_head}..main")
-              if [ -n "$fork_commits" ]; then
-                git cherry-pick $fork_commits
-              fi
-              git push origin "HEAD:refs/heads/${temp_branch}" --force
-              build_sha=$(git rev-parse HEAD)
-            fi
-          else
-            echo "Merging upstream tag $TAG ($tag_commit) into main..."
-            if git merge --no-edit "$tag_commit"; then
-              git push origin main
-              build_sha=$(git rev-parse HEAD)
-            else
-              conflicts=$(git diff --name-only --diff-filter=U || true)
-              status=$(git status --short || true)
-              git merge --abort || true
+            git checkout -B "$branch" "refs/remotes/origin/${branch}"
+            tag_commit=$(git rev-parse -q --verify "refs/tags/${tag}^{commit}")
 
-              issue_title="Sync conflict on ${TAG}"
-              body=$(cat <<EOF
-          Automated merge of upstream tag \`${TAG}\` from \`grapedjuice/ytm-rs\` into \`${GH_REPO}\` failed due to merge conflicts.
+            if git merge-base --is-ancestor "$tag_commit" HEAD; then
+              echo "$tag is already merged into $branch."
+            else
+              echo "Merging upstream tag $tag ($tag_commit) into $branch..."
+              if git merge --no-edit "$tag_commit"; then
+                git push origin "$branch"
+              else
+                conflicts=$(git diff --name-only --diff-filter=U || true)
+                status=$(git status --short || true)
+                git merge --abort || true
+
+                issue_title="Sync conflict on ${tag} (${branch})"
+                body=$(cat <<EOF
+          Automated merge of upstream tag \`${tag}\` from \`grapedjuice/ytm-rs\` into \`${GH_REPO}\` (branch \`${branch}\`) failed due to merge conflicts.
 
           ### Conflicted files
           \`\`\`
@@ -167,44 +173,54 @@ jobs:
 
           Please resolve the conflict locally:
           \`\`\`bash
+          git checkout ${branch}
           git fetch upstream --tags
-          git merge ${TAG}
-          # resolve conflicts, commit, and push main
+          git merge ${tag}
+          # resolve conflicts, commit, and push ${branch}
           \`\`\`
           EOF
           )
-              existing=$(gh issue list --repo "$GH_REPO" --state open --search "\"${issue_title}\" in:title" --json number --jq '.[0].number // empty')
-              if [ -n "$existing" ]; then
-                gh issue comment "$existing" --repo "$GH_REPO" --body "$body"
-              else
-                gh issue create --repo "$GH_REPO" --title "$issue_title" --body "$body"
+                existing=$(gh issue list --repo "$GH_REPO" --state open --search "\"${issue_title}\" in:title" --json number --jq '.[0].number // empty')
+                if [ -n "$existing" ]; then
+                  gh issue comment "$existing" --repo "$GH_REPO" --body "$body"
+                else
+                  gh issue create --repo "$GH_REPO" --title "$issue_title" --body "$body"
+                fi
+                exit 1
               fi
-              exit 1
             fi
-          fi
 
-          echo "build_sha=$build_sha" >> "$GITHUB_OUTPUT"
-          echo "temp_branch=$temp_branch" >> "$GITHUB_OUTPUT"
+            sha=$(git rev-parse HEAD)
+            entry=$(echo "$item" | jq -c --arg sha "$sha" '. + {build_sha: $sha}')
+            builds=$(echo "$builds" | jq -c --argjson e "$entry" '. + [$e]')
+          done < <(echo "$TARGETS" | jq -c '.[]')
+
+          echo "Built matrix: $builds"
+          echo "builds=$builds" >> "$GITHUB_OUTPUT"
 
   windows:
     needs: [check, sync]
     runs-on: windows-latest
-    name: windows (x64)
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJson(needs.sync.outputs.builds) }}
+    name: windows (${{ matrix.release.tag }})
     env:
-      VERSION: ${{ needs.check.outputs.version }}
-      YTM_VERSION: ${{ needs.check.outputs.version }}
+      VERSION: ${{ matrix.release.version }}
+      YTM_VERSION: ${{ matrix.release.version }}
       YTM_LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
       YTM_LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ needs.sync.outputs.build_sha }}
+          ref: ${{ matrix.release.build_sha }}
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: x64
+          key: x64-${{ matrix.release.branch }}
 
       - name: Build
         run: cargo build --release --locked
@@ -227,7 +243,7 @@ jobs:
 
       - uses: actions/upload-artifact@v5
         with:
-          name: windows-x64
+          name: windows-x64-${{ matrix.release.tag }}
           path: |
             installer/Output/ytm-rs-setup-${{ env.VERSION }}.exe
             installer/Output/ytm-rs-portable-${{ env.VERSION }}.zip
@@ -240,63 +256,70 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ needs.sync.outputs.build_sha }}
+          ref: main
           fetch-depth: 0
 
       - uses: actions/download-artifact@v5
         with:
-          path: files
-          merge-multiple: true
+          path: artifacts
 
-      - name: Publish release
+      - name: Publish releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.check.outputs.tag }}
-          VERSION: ${{ needs.check.outputs.version }}
-          PRERELEASE: ${{ needs.check.outputs.prerelease }}
-          UPSTREAM_TITLE: ${{ needs.check.outputs.upstream_title }}
-          BUILD_SHA: ${{ needs.sync.outputs.build_sha }}
-          TEMP_BRANCH: ${{ needs.sync.outputs.temp_branch }}
+          BUILDS: ${{ needs.sync.outputs.builds }}
         run: |
           set -euo pipefail
-          ls -lh files
-          compgen -G "files/ytm-rs-setup-*.exe" >/dev/null
+          git fetch origin +refs/heads/*:refs/remotes/origin/*
+          while read -r item; do
+            [ -n "$item" ] || continue
+            tag=$(echo "$item" | jq -r '.tag')
+            version=$(echo "$item" | jq -r '.version')
+            prerelease=$(echo "$item" | jq -r '.prerelease')
+            upstream_title=$(echo "$item" | jq -r '.upstream_title')
+            build_sha=$(echo "$item" | jq -r '.build_sha')
 
-          git tag -f "$TAG" "$BUILD_SHA"
-          git push origin "refs/tags/${TAG}" --force
+            dir="artifacts/windows-x64-${tag}"
+            ls -lh "$dir"
+            compgen -G "${dir}/ytm-rs-setup-*.exe" >/dev/null
 
-          upstream_body=$(gh release view "$TAG" -R grapedjuice/ytm-rs --json body --jq '.body // ""' || true)
-          {
-            echo "Patched fork build of [grapedjuice/ytm-rs ${TAG}](https://github.com/grapedjuice/ytm-rs/releases/tag/${TAG})."
-            echo
-            echo "**Fork additions:**"
-            echo "- Track 3-dots menu: **Not interested** (\"Не интересует\") & **Hide recommendations with this artist** (\"Скрыть рекомендации с исполнителем\")."
-            echo "- Self-updating builds pointing to \`MjKey/ytm-rs\` releases."
-            if [ -n "$upstream_body" ]; then
+            git fetch origin "$build_sha" || true
+            git tag -f "$tag" "$build_sha"
+            git push origin "refs/tags/${tag}" --force
+
+            upstream_body=$(gh release view "$tag" -R grapedjuice/ytm-rs --json body --jq '.body // ""' || true)
+            {
+              echo "Patched fork build of [grapedjuice/ytm-rs ${tag}](https://github.com/grapedjuice/ytm-rs/releases/tag/${tag})."
               echo
-              echo "---"
-              echo
-              printf '%s\n' "$upstream_body"
-            fi
-          } > notes.md
+              echo "**Fork additions:**"
+              echo "- Track 3-dots menu: **Not interested** (\"Не интересует\") & **Hide recommendations with this artist** (\"Скрыть рекомендации с исполнителем\")."
+              echo "- Local HTTP API on \`http://127.0.0.1:7947\` (\`/status\`, \`/like\`, \`/dislike\`, \`/hide-artist\`, \`/not-interested\`)."
+              echo "- Self-updating builds pointing to \`MjKey/ytm-rs\` releases."
+              if [ -n "$upstream_body" ]; then
+                echo
+                echo "---"
+                echo
+                printf '%s\n' "$upstream_body"
+              fi
+            } > notes.md
 
-          title="${UPSTREAM_TITLE:-ytm-rs ${VERSION}}"
-          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" files/* --repo "$GH_REPO" --clobber
-            if [ "$PRERELEASE" = "true" ]; then
-              gh release edit "$TAG" --repo "$GH_REPO" --title "$title" --notes-file notes.md --draft=false --prerelease=true
+            title="${upstream_title:-ytm-rs ${version}}"
+            if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+              gh release upload "$tag" "${dir}"/* --repo "$GH_REPO" --clobber
+              if [ "$prerelease" = "true" ]; then
+                gh release edit "$tag" --repo "$GH_REPO" --title "$title" --notes-file notes.md --draft=false --prerelease=true
+              else
+                gh release edit "$tag" --repo "$GH_REPO" --title "$title" --notes-file notes.md --draft=false --prerelease=false --latest=true
+              fi
             else
-              gh release edit "$TAG" --repo "$GH_REPO" --title "$title" --notes-file notes.md --draft=false --prerelease=false --latest=true
+              gh release create "$tag" "${dir}"/* --repo "$GH_REPO" --draft --prerelease="$prerelease" --target "$build_sha" --title "$title" --notes-file notes.md
+              if [ "$prerelease" = "true" ]; then
+                gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease=true
+              else
+                gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease=false --latest=true
+              fi
             fi
-          else
-            gh release create "$TAG" files/* --repo "$GH_REPO" --draft --prerelease="$PRERELEASE" --target "$BUILD_SHA" --title "$title" --notes-file notes.md
-            if [ "$PRERELEASE" = "true" ]; then
-              gh release edit "$TAG" --repo "$GH_REPO" --draft=false --prerelease=true
-            else
-              gh release edit "$TAG" --repo "$GH_REPO" --draft=false --prerelease=false --latest=true
-            fi
-          fi
+          done < <(echo "$BUILDS" | jq -c '.[]')
 
           # Keep the newest 7 nightly pre-releases, matching upstream.
           gh release list --repo "$GH_REPO" --limit 200 --json tagName,isPrerelease,createdAt \
@@ -306,7 +329,3 @@ jobs:
             echo "Removing old nightly $old_tag"
             gh release delete "$old_tag" --repo "$GH_REPO" --yes --cleanup-tag || true
           done
-
-          if [ -n "$TEMP_BRANCH" ]; then
-            git push origin ":refs/heads/${TEMP_BRANCH}" || true
-          fi

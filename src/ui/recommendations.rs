@@ -189,20 +189,6 @@ impl Recommendations {
         }
     }
 
-    pub fn clear_tracks(&mut self) {
-        if !self.tracks.is_empty() {
-            self.tracks.clear();
-            self.rebuild();
-        }
-    }
-
-    pub fn clear_artists(&mut self) {
-        if !self.artists.is_empty() {
-            self.artists.clear();
-            self.rebuild();
-        }
-    }
-
     pub fn clear_all(&mut self) {
         if !self.is_empty() {
             self.tracks.clear();
