@@ -296,7 +296,7 @@ pub fn menu_items(ui: &mut egui::Ui, t: &Track, acts: &mut Vec<Action>) {
             }
         }
         many => {
-            widgets::menu_submenu(ui, Some(icon::USERS), crate::tr!("ui-hide-artist-recs"), |ui| {
+            artist_submenu(ui, icon::USERS, crate::tr!("ui-hide-artist-recs"), |ui| {
                 widgets::menu_body(ui, 220.0);
                 let mut unhidden = Vec::new();
                 for artist in many {
@@ -319,6 +319,27 @@ pub fn menu_items(ui: &mut egui::Ui, t: &Track, acts: &mut Vec<Action>) {
             });
         }
     }
+}
+
+fn artist_submenu(ui: &mut egui::Ui, glyph: char, label: &str, contents: impl FnOnce(&mut egui::Ui)) {
+    use egui::containers::menu::SubMenu;
+    let m = crate::preset::active().app.menu_look;
+    let text = ui.painter().layout_no_wrap(label.to_owned(), crate::theme::regular(14.0), crate::theme::text());
+    let need = text.size().x + if m.icon_right { 52.0 } else { 56.0 } + 22.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width().max(need), m.row_px.max(26.0)), egui::Sense::click());
+    let response = widgets::named(response, label).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let sub_id = SubMenu::id_from_widget_id(response.id);
+    let open = egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item == Some(sub_id));
+    let lit = response.hovered() || open;
+    if lit {
+        ui.painter().rect_filled(rect, crate::theme::menu_row_radius(), crate::theme::glass(m.hover));
+    }
+    let color = if lit { crate::theme::text() } else { crate::theme::text_dim() };
+    let (icon_x, text_x) = if m.icon_right { (rect.right() - 19.0, rect.left() + 12.0) } else { (rect.left() + 19.0, rect.left() + 40.0) };
+    widgets::icon_at(ui, egui::pos2(icon_x, rect.center().y), glyph, 16.0, color);
+    ui.painter().galley(egui::pos2(text_x, rect.center().y - text.size().y / 2.0), text, crate::theme::text());
+    widgets::icon_at(ui, egui::pos2(rect.right() - 18.0, rect.center().y), icon::CHEVRON_RIGHT, 14.0, color);
+    SubMenu::new().show(ui, &response, contents);
 }
 
 #[cfg(test)]
