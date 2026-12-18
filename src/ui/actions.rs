@@ -352,6 +352,34 @@ impl App {
                     hidden.remove(&id);
                 }
             }
+            Action::NotInterested(track, hide) => {
+                self.recommendations.set_not_interested(&track, hide);
+                if hide {
+                    if self.logged_in {
+                        self.backend.request(Req::NotInterested { video_id: track.id.clone() });
+                    }
+                    self.queue.drop_upcoming_matching(|t| t.id == track.id);
+                    if !self.jam.guest() && (self.current_id() == Some(track.id.as_str()) || self.playing_id() == Some(track.id.as_str())) {
+                        self.skip_disliked();
+                    }
+                    self.toast(crate::tr!("status-not-interested"));
+                } else {
+                    self.toast(crate::tr!("status-not-interested-removed"));
+                }
+            }
+            Action::HideArtistRecs(artist, hide) => {
+                self.recommendations.set_artist_hidden(&artist, hide);
+                if hide {
+                    let recs = &self.recommendations;
+                    self.queue.drop_upcoming_matching(|t| recs.hides_track(t));
+                    if !self.jam.guest() && self.current().is_some_and(|t| self.recommendations.hides_track(t)) {
+                        self.skip_disliked();
+                    }
+                    self.toast(crate::tr!("status-artist-recs-hidden", artist = artist.name.as_str()));
+                } else {
+                    self.toast(crate::tr!("status-artist-recs-shown", artist = artist.name.as_str()));
+                }
+            }
             Action::Share(target) => {
                 self.share_pending = Some(share_url(&target, self.youtube_links));
                 self.toast(crate::tr!("status-link-copied"));

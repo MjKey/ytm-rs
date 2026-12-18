@@ -699,7 +699,10 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
         let title = home_label(&s.title);
         match &s.kind {
             ShelfKind::Cards(cards) => {
-                let cards: Vec<&Card> = cards.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).collect();
+                let cards: Vec<&Card> = cards
+                    .iter()
+                    .filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t)) && !app.recommendations.hides_card(c))
+                    .collect();
                 if cards.is_empty() {
                     continue;
                 }
@@ -711,8 +714,12 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
                 }
             }
             ShelfKind::Songs { tracks, rows: n, episodes } => {
+                let visible: Vec<Track> = tracks.iter().filter(|t| !app.recommendations.hides_track(t)).cloned().collect();
+                if visible.is_empty() {
+                    continue;
+                }
                 let more = picks == Some(i) && !h.picks_loading && !h.picks_expanded;
-                if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, title, s.strapline.as_deref(), tracks, *n, !*episodes, more, Some(&mut hide)) && more {
+                if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, title, s.strapline.as_deref(), &visible, *n, !*episodes, more, Some(&mut hide)) && more {
                     more_picks = tracks.last().map(|t| t.id.clone());
                 }
             }
@@ -3399,6 +3406,69 @@ fn settings_content(app: &mut App, ui: &mut Ui) {
                 slider_track(ui, &mut ratings.unlike_hold_ms, (MIN_UNLIKE_MS, MAX_UNLIKE_MS, 50.0), Some(DEFAULT_UNLIKE_MS), 112.0, tr!("settings-ratings-hold-to-remove"));
             });
         });
+    });
+    settings_recommendations(app, ui);
+}
+
+/// Settings › Content & ratings: tracks marked "Not interested" and hidden artists.
+fn settings_recommendations(app: &mut App, ui: &mut Ui) {
+    settings_section(ui, tr!("settings-hidden-recommendations"), None, None, |ui| {
+        if app.recommendations.is_empty() {
+            let text = tr!("settings-hidden-recommendations-none");
+            if !filter_show(ui, text) {
+                return;
+            }
+            let w = ui.available_width();
+            let base = widgets::ui_base();
+            let g = widgets::galley_based(ui, text, theme::regular(13.0), theme::text_dim(), w, base);
+            let (rect, _) = ui.allocate_exact_size(vec2(w, (g.size().y + 26.0).max(58.0)), Sense::hover());
+            let x = if base.is_some() { rect.right() - g.size().x } else { rect.left() };
+            ui.painter().galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme::text_dim());
+            return;
+        }
+        let mut remove_artist = None;
+        let mut remove_track = None;
+        let mut clear_all = false;
+        let mut first = true;
+        for (i, artist) in app.recommendations.artists.iter().enumerate() {
+            if !first {
+                divider(ui);
+            }
+            first = false;
+            setting_row(ui, &artist.name, Some(tr!("ui-artist")), |ui| {
+                if widgets::pill(ui, tr!("settings-hidden-recommendations-show"), None, false).clicked() {
+                    remove_artist = Some(i);
+                }
+            });
+        }
+        for track in &app.recommendations.tracks {
+            if !first {
+                divider(ui);
+            }
+            first = false;
+            let desc = (!track.artist.is_empty()).then_some(track.artist.as_str());
+            setting_row(ui, &track.title, desc, |ui| {
+                if widgets::pill(ui, tr!("settings-hidden-recommendations-show"), None, false).clicked() {
+                    remove_track = Some(track.id.clone());
+                }
+            });
+        }
+        divider(ui);
+        setting_row(ui, tr!("settings-hidden-recommendations-clear"), None, |ui| {
+            if widgets::pill(ui, tr!("settings-hidden-recommendations-clear"), None, false).clicked() {
+                clear_all = true;
+            }
+        });
+        if clear_all {
+            app.recommendations.clear_all();
+        } else {
+            if let Some(i) = remove_artist {
+                app.recommendations.remove_artist_at(i);
+            }
+            if let Some(id) = remove_track {
+                app.recommendations.remove_not_interested_id(&id);
+            }
+        }
     });
 }
 

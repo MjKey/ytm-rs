@@ -18,6 +18,7 @@ pub fn reset(signed_in: bool) {
     REMOVING_SONGS.write().unwrap_or_else(|e| e.into_inner()).clear();
     crate::ytm::forget_library_toggles();
     crate::ytm::forget_speed_dial();
+    crate::ytm::forget_not_interested();
 }
 
 /// Whether the album is in the library; `None` signed out.

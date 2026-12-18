@@ -326,6 +326,7 @@ fn top_card(r: &Value) -> Option<Card> {
     let target = match nav["watchEndpoint"]["videoId"].as_str() {
         Some(id) => {
             note_library_toggle(id, &r["menu"]);
+            note_not_interested(id, &r["menu"]);
             Target::Song(Track {
                 id: id.to_owned(),
                 title: title.clone(),
@@ -2803,6 +2804,51 @@ pub async fn set_speed_dial(api: &Api, target: &Target, pinned: bool) -> anyhow:
     Ok(())
 }
 
+/// Cached "Not interested" / dismiss feedback tokens per song for the current signed-in account.
+static NOT_INTERESTED: std::sync::LazyLock<std::sync::RwLock<std::collections::HashMap<String, String>>> = std::sync::LazyLock::new(Default::default);
+
+fn not_interested_tokens() -> std::sync::RwLockWriteGuard<'static, std::collections::HashMap<String, String>> {
+    NOT_INTERESTED.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Forget cached "Not interested" tokens on sign-out or channel switch.
+pub fn forget_not_interested() {
+    not_interested_tokens().clear();
+}
+
+fn note_not_interested(video_id: &str, menu: &Value) {
+    if let Some(token) = parse_not_interested(menu) {
+        not_interested_tokens().insert(video_id.to_owned(), token);
+    }
+}
+
+fn parse_not_interested(menu: &Value) -> Option<String> {
+    arr(&menu["menuRenderer"]["items"]).iter().find_map(|i| {
+        let item = &i["menuServiceItemRenderer"];
+        let icon = item["icon"]["iconType"].as_str()?;
+        if !matches!(icon, "NOT_INTERESTED" | "DO_NOT_DISTURB" | "DISMISS" | "HIDE_IMAGE") {
+            return None;
+        }
+        item["serviceEndpoint"]["feedbackEndpoint"]["feedbackToken"]
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+/// Sends YouTube Music's "Not interested" feedback token for `video_id` if one was
+/// carried by its menu. Returns `Ok(false)` when no token was cached.
+pub async fn send_not_interested(api: &Api, video_id: &str) -> anyhow::Result<bool> {
+    let token = NOT_INTERESTED.read().unwrap_or_else(|e| e.into_inner()).get(video_id).cloned();
+    let Some(token) = token else {
+        return Ok(false);
+    };
+    let v = api.call_signed_in("feedback", json!({ "feedbackTokens": [token] })).await?;
+    anyhow::ensure!(v["feedbackResponses"][0]["isProcessed"] == true, "YouTube Music didn't take the change");
+    not_interested_tokens().remove(video_id);
+    Ok(true)
+}
+
 /// Each song in a `next` answer's panel, with its menu: the song itself and, on Premium,
 /// the other version paired with it.
 fn panel_menus(v: &Value) -> impl Iterator<Item = (&str, &Value)> {
@@ -3023,6 +3069,7 @@ fn two_row(r: &Value) -> Option<Card> {
     };
     if let Target::Song(t) = &target {
         note_library_toggle(&t.id, &r["menu"]);
+        note_not_interested(&t.id, &r["menu"]);
     }
     note_speed_dial(&target, &r["menu"]);
     if let Target::Album(id) = &target {
@@ -3226,6 +3273,7 @@ fn list_item(r: &Value) -> Option<Track> {
     let track_nr = text(&r["index"]).and_then(|n| n.parse().ok());
     let stands_for = like_target(&r["menu"]).filter(|v| *v != id);
     note_library_toggle(&id, &r["menu"]);
+    note_not_interested(&id, &r["menu"]);
     Some(Track { id, title, artists, album, duration, thumbs: thumbs(&r["thumbnail"]["musicThumbnailRenderer"]), track_nr, plays, music_video, video, explicit: explicit(&r["badges"]), stands_for })
 }
 
@@ -3257,6 +3305,7 @@ fn panel_item(r: &Value) -> Option<Track> {
         .find(|run| page_type(run) == Some("MUSIC_PAGE_TYPE_ALBUM"))
         .map(|run| Link { name: run["text"].as_str().unwrap_or_default().to_owned(), id: browse_id(run) });
     note_library_toggle(&id, &r["menu"]);
+    note_not_interested(&id, &r["menu"]);
     Some(Track {
         id,
         title,
@@ -5519,6 +5568,19 @@ mod tests {
             "toggledServiceEndpoint": {"feedbackEndpoint": {"feedbackToken": "remove"}}}}]}});
         assert_eq!(parse_speed_dial(&bookmark), None);
         assert_eq!(parse_speed_dial(&json!({"menuRenderer": {"items": []}})), None);
+    }
+
+    #[test]
+    fn not_interested_token_is_read_from_menu() {
+        let item = |icon: &str, token: &str| json!({
+            "menuServiceItemRenderer": {
+                "icon": {"iconType": icon},
+                "serviceEndpoint": {"feedbackEndpoint": {"feedbackToken": token}}
+            }
+        });
+        assert_eq!(parse_not_interested(&json!({"menuRenderer": {"items": [item("NOT_INTERESTED", "tok1")]}})).as_deref(), Some("tok1"));
+        assert_eq!(parse_not_interested(&json!({"menuRenderer": {"items": [item("DO_NOT_DISTURB", "tok2")]}})).as_deref(), Some("tok2"));
+        assert_eq!(parse_not_interested(&json!({"menuRenderer": {"items": [item("QUEUE_ADD", "tok3")]}})), None);
     }
 
     #[test]
