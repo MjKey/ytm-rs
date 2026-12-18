@@ -261,7 +261,8 @@ jobs:
 
       - uses: actions/download-artifact@v5
         with:
-          path: artifacts
+          path: files
+          merge-multiple: true
 
       - name: Publish releases
         env:
@@ -270,6 +271,7 @@ jobs:
           BUILDS: ${{ needs.sync.outputs.builds }}
         run: |
           set -euo pipefail
+          ls -lh files
           git fetch origin +refs/heads/*:refs/remotes/origin/*
           while read -r item; do
             [ -n "$item" ] || continue
@@ -279,9 +281,9 @@ jobs:
             upstream_title=$(echo "$item" | jq -r '.upstream_title')
             build_sha=$(echo "$item" | jq -r '.build_sha')
 
-            dir="artifacts/windows-x64-${tag}"
-            ls -lh "$dir"
-            compgen -G "${dir}/ytm-rs-setup-*.exe" >/dev/null
+            setup="files/ytm-rs-setup-${version}.exe"
+            portable="files/ytm-rs-portable-${version}.zip"
+            [ -f "$setup" ] && [ -f "$portable" ]
 
             git fetch origin "$build_sha" || true
             git tag -f "$tag" "$build_sha"
@@ -305,14 +307,14 @@ jobs:
 
             title="${upstream_title:-ytm-rs ${version}}"
             if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
-              gh release upload "$tag" "${dir}"/* --repo "$GH_REPO" --clobber
+              gh release upload "$tag" "$setup" "$portable" --repo "$GH_REPO" --clobber
               if [ "$prerelease" = "true" ]; then
                 gh release edit "$tag" --repo "$GH_REPO" --title "$title" --notes-file notes.md --draft=false --prerelease=true
               else
                 gh release edit "$tag" --repo "$GH_REPO" --title "$title" --notes-file notes.md --draft=false --prerelease=false --latest=true
               fi
             else
-              gh release create "$tag" "${dir}"/* --repo "$GH_REPO" --draft --prerelease="$prerelease" --target "$build_sha" --title "$title" --notes-file notes.md
+              gh release create "$tag" "$setup" "$portable" --repo "$GH_REPO" --draft --prerelease="$prerelease" --target "$build_sha" --title "$title" --notes-file notes.md
               if [ "$prerelease" = "true" ]; then
                 gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease=true
               else
