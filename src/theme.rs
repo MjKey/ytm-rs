@@ -104,23 +104,28 @@ pub fn menu_fill() -> Color32 {
     }
     let look = &crate::preset::active().app;
     // See-through only when what's behind is really frosted: menus have to stay readable.
-    let alpha = if look.glass.menu.is_some() && crate::shader::glass_ready() { look.menu_look.alpha } else { look.menu_look.alpha.max(0.85) };
+    let alpha = if look.glass.menu.is_some_and(|g| g[0] > 0.0) && crate::shader::glass_ready() { look.menu_look.alpha } else { look.menu_look.alpha.max(0.85) };
     let color = crate::preset::colour(&look.menu_color).filter(|c| alpha >= look.menu_look.alpha.max(0.6) || c.r() as u32 + c.g() as u32 + c.b() as u32 <= 380).unwrap_or(Color32::from_rgb(38, 34, 42));
     with_alpha(color, alpha)
 }
 
-/// Menu colour for what has no frost behind it (toasts, the selection bar, the volume
-/// popup): never so see-through that it needs the blur to stay readable.
+/// Menu colour for what has no frost behind it (toasts, the selection bar): never so
+/// see-through that it needs the blur to stay readable.
 pub fn menu_fill_solid() -> Color32 {
+    menu_fill_alpha(crate::preset::active().app.menu_look.alpha.max(0.85))
+}
+
+/// Menu colour at an `alpha` of its own, for a menu with its own frost behind it. A theme
+/// file's colour and light mode's white stay solid.
+pub fn menu_fill_alpha(alpha: f32) -> Color32 {
     if let Some(c) = filed(F_MENU) {
         return c;
     }
     if light() {
         return Color32::WHITE;
     }
-    let look = &crate::preset::active().app;
-    let color = crate::preset::colour(&look.menu_color).unwrap_or(Color32::from_rgb(38, 34, 42));
-    with_alpha(color, look.menu_look.alpha.max(0.85))
+    let color = crate::preset::colour(&crate::preset::active().app.menu_color).unwrap_or(Color32::from_rgb(38, 34, 42));
+    with_alpha(color, alpha)
 }
 
 /// What popups and menus are drawn on.
@@ -225,7 +230,7 @@ impl FileTheme {
 pub fn theme_template(accent: Color32) -> String {
     let hex = |c: Color32| egui::ecolor::HexColor::Hex6(c).to_string();
     format!(
-        "# ytm-rs colours. One \"name = #rrggbb\" on each line.\n\
+        "# Aeri colours. One \"name = #rrggbb\" on each line.\n\
          # Save the file and the app follows within a couple of seconds: no restart.\n\
          # Lines starting with # are ignored. Remove the # to use one.\n\
          \n\
@@ -261,6 +266,9 @@ pub fn ensure_theme_file(path: &std::path::Path, accent: Color32) -> std::io::Re
 /// Open a text file to edit: Notepad on Windows (a .conf file has no program of its own
 /// there), the system's text editor elsewhere.
 pub fn open_in_editor(path: &std::path::Path) {
+    if crate::open::blocked() {
+        return;
+    }
     #[cfg(windows)]
     let cmd = std::process::Command::new("notepad").arg(path).spawn();
     #[cfg(target_os = "macos")]
@@ -795,19 +803,42 @@ pub fn on_fill(fill: Color32) -> Color32 {
 
 /// `c`, with only as much black mixed in as it takes to reach this contrast on a light `bg`.
 pub fn deepen(c: Color32, bg: Color32, ratio: f32) -> Color32 {
+    toward(c, Color32::BLACK, bg, ratio)
+}
+
+/// `c`, with only as much white mixed in as it takes to reach this contrast on a dark `bg`.
+pub fn lighten(c: Color32, bg: Color32, ratio: f32) -> Color32 {
+    toward(c, Color32::WHITE, bg, ratio)
+}
+
+fn toward(c: Color32, end: Color32, bg: Color32, ratio: f32) -> Color32 {
     if contrast(c, bg) >= ratio {
         return c;
     }
     let (mut lo, mut hi) = (0.0, 1.0);
     for _ in 0..8 {
         let mid = (lo + hi) / 2.0;
-        if contrast(lerp_color(c, Color32::BLACK, mid), bg) >= ratio {
+        if contrast(lerp_color(c, end, mid), bg) >= ratio {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    lerp_color(c, Color32::BLACK, hi)
+    lerp_color(c, end, hi)
+}
+
+static BEHIND: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::from_le_bytes([24, 24, 24, 255]));
+
+/// About what a dark page (or now playing) shows behind its text, its art as dimmed: as last
+/// drawn, so what's drawn over it can keep its contrast.
+pub fn behind() -> Color32 {
+    let [r, g, b, _] = BEHIND.load(std::sync::atomic::Ordering::Relaxed).to_le_bytes();
+    Color32::from_rgb(r, g, b)
+}
+
+/// See [`behind`].
+pub fn set_behind(c: Color32) {
+    BEHIND.store(u32::from_le_bytes(c.to_array()), std::sync::atomic::Ordering::Relaxed);
 }
 
 // ------------------------------------------------------------------ motion
@@ -869,6 +900,17 @@ static RUBBER_BAND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// listener leaves it on.
 fn rubber_band() -> bool {
     cfg!(target_os = "macos") && RUBBER_BAND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Settings › Appearance › Always show scrollbars (overrides themes that hide them).
+static ALWAYS_SHOW_SCROLLBARS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn always_show_scrollbars() -> bool {
+    ALWAYS_SHOW_SCROLLBARS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_always_show_scrollbars(on: bool) -> bool {
+    ALWAYS_SHOW_SCROLLBARS.swap(on, std::sync::atomic::Ordering::Relaxed) != on
 }
 
 /// Set whether pages pull past their ends on macOS.
@@ -1032,6 +1074,14 @@ pub mod icon {
     pub const SHRINK: char = '\u{e220}';
     pub const UPLOAD: char = '\u{e19e}';
     pub const USERS: char = '\u{e1a4}';
+    /// Not in the icon font: `icon_at` draws Lucide's chart-no-axes-column for it.
+    pub const CHART: char = '\u{f0000}';
+    /// Not in the icon font either: `icon_at` draws Lucide's ban for it.
+    pub const BAN: char = '\u{f0001}';
+    /// Not in the icon font: `icon_at` draws Lucide's eye / eye-off / mic-vocal-off for it.
+    pub const EYE: char = '\u{f0002}';
+    pub const EYE_OFF: char = '\u{f0003}';
+    pub const MIC_VOCAL_OFF: char = '\u{f0004}';
     pub const COPY: char = '\u{e09e}';
     pub const LINK: char = '\u{e102}';
     pub const CROWN: char = '\u{e1d6}';
@@ -1844,7 +1894,7 @@ pub fn install_style(ctx: &egui::Context) {
         // back (#190). On macOS it springs back, as the system's scrolling does, while the
         // listener's setting is on (#831).
         s.spacing.scroll.kinetic.rubber_band = rubber_band();
-        if crate::preset::active().app.hide_scrollbars {
+        if crate::preset::active().app.hide_scrollbars && !always_show_scrollbars() {
             let bar = &mut s.spacing.scroll;
             (bar.dormant_handle_opacity, bar.active_handle_opacity, bar.interact_handle_opacity) = (0.0, 0.0, 0.0);
             (bar.dormant_background_opacity, bar.active_background_opacity, bar.interact_background_opacity) = (0.0, 0.0, 0.0);
@@ -2091,6 +2141,19 @@ mod tests {
         assert!(contrast(deep, BG_LIGHT) < 3.3);
         let dark = Color32::from_rgb(0x20, 0x20, 0x60);
         assert_eq!(deepen(dark, BG_LIGHT, 3.0), dark);
+    }
+
+    #[test]
+    fn lightening_reaches_the_contrast_and_leaves_what_has_it() {
+        // A blue cover's accent on its playing row was 2:1.
+        let (blue, row) = (Color32::from_rgb(0x2c, 0x57, 0xdc), Color32::from_rgb(0x24, 0x35, 0x63));
+        assert!(contrast(blue, row) < 2.1);
+        let light = lighten(blue, row, 4.5);
+        assert!((4.5..4.8).contains(&contrast(light, row)), "{light:?}");
+        // Still blue.
+        assert!(light.b() > light.r() + 40, "{light:?}");
+        let pale = Color32::from_rgb(0xc0, 0xd8, 0xff);
+        assert_eq!(lighten(pale, row, 4.5), pale);
     }
 
     fn fixed(weight: f32) -> SysFace {

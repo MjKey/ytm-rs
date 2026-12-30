@@ -30,9 +30,18 @@ status-uploading = Загрузка треков: { $count }…
 status-liking = Добавление лайков: { $count }…
 status-downloading = Скачивается «{ $title }»
 status-downloaded = Скачано: «{ $title }»
+status-playlist-exported = Экспортирован «{ $title }»
+status-export-repeated-page = YouTube Music дважды прислал одну и ту же страницу этого плейлиста, поэтому он не экспортирован. Повторите попытку позже.
 status-deleted = «{ $title }» удалено
 status-playlist-loading = Плейлист ещё загружается. Попробуйте через несколько секунд.
 status-playlist-reload = YouTube Music не передал позиции треков. Обновите плейлист и повторите попытку.
+status-song-sound-forgotten =
+    { $count ->
+        [one] Настройки звука этого трека забыты
+        [few] Настройки звука { $count } треков забыты
+        [many] Настройки звука { $count } треков забыты
+       *[other] Настройки звука { $count } треков забыты
+    }
 status-queue-changed = Очередь изменилась, поэтому отменить действие нельзя
 status-video-unavailable = Не удалось показать видео
 status-upload-deleted = Удалено из загруженного
@@ -40,10 +49,6 @@ status-disliked = Поставлена отметка «Не нравится»
 status-dislike-failed = Не удалось поставить «Не нравится»
 status-undisliked = Отметка «Не нравится» снята
 status-undislike-failed = Не удалось снять «Не нравится»
-status-not-interested = Скрыто из рекомендаций
-status-not-interested-removed = Возвращено в рекомендации
-status-artist-recs-hidden = Рекомендации с { $artist } скрыты
-status-artist-recs-shown = Рекомендации с { $artist } снова включены
 status-unlike-failed = Не удалось снять лайк
 status-explicit-skipped = Трек с пометкой E пропущен
 status-no-clean-tracks = Все доступные треки помечены E

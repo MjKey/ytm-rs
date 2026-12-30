@@ -6,11 +6,15 @@ mod i18n;
 mod appicon;
 mod autostart;
 mod fullscreen;
+mod dash;
 mod hls;
 mod proxy;
 mod quality;
+mod raster;
+mod recap;
 mod renderer;
 mod rtss;
+mod aerilink;
 mod airplay;
 mod chromecast;
 mod art;
@@ -22,18 +26,24 @@ mod bidi;
 mod audio_cache;
 mod cache;
 mod canvas;
+mod covers;
 mod deeplink;
 mod destination;
 mod discord;
+mod dns;
+mod elsewhere;
 #[cfg(target_os = "macos")]
 mod dock_icon;
 mod downloads;
 mod hotkeys;
 mod images;
 mod jam;
+mod japanese;
 mod innertube;
+mod h264;
 mod jsc;
 mod heatmap;
+mod history;
 mod hook;
 mod lastfm;
 mod scrobble_store;
@@ -42,7 +52,9 @@ mod scrobble_tests;
 mod login;
 mod link;
 mod listenbrainz;
+mod local_api;
 mod locale;
+mod lookups;
 mod lyrics;
 mod lyrics_cache;
 #[cfg(target_os = "macos")]
@@ -58,7 +70,6 @@ mod open;
 mod opus;
 mod playlist_export;
 mod preset;
-mod local_api;
 mod recognize;
 mod remote;
 mod shader;
@@ -73,9 +84,11 @@ mod translate;
 mod tray;
 mod trim;
 mod turnstile;
+mod tv;
 mod ui;
 mod update;
 mod video;
+mod waveform;
 mod webmusic;
 mod ytdlp;
 mod ytm;
@@ -150,10 +163,17 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     init_logging();
+    // A folder the user chose is theirs to share.
+    #[cfg(unix)]
+    if std::env::var_os("YTM_DATA_DIR").is_none() && update::portable_dir().is_none() {
+        keep_private(&data_dir());
+    }
     settle_window_system();
     trim_heap_periodically();
+    trim::watch();
     update::clean_portable();
     stream::init_dev_hooks();
+    dns::init(&data_dir());
     proxy::init(&data_dir());
     // The user's own audio sources, read from the credential store: off this thread, so
     // the window doesn't wait for it. A song started before they're read plays from YouTube.
@@ -169,7 +189,7 @@ fn main() -> eframe::Result {
     let background = std::env::var_os("YTM_BACKGROUND").is_some();
     ui::init_titlebar(&data_dir());
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("YT Music")
+        .with_title("Aeri")
         .with_app_id("ytm-rs")
         .with_inner_size(DEFAULT_SIZE)
         .with_min_inner_size(MIN_SIZE)
@@ -258,7 +278,7 @@ fn main() -> eframe::Result {
             theme::follow_system_scheme(wake);
             // Whether song notifications can show here (Windows: a Start menu entry).
             notify::look_up();
-            // Keep `ytm-rs:` links pointing at this copy; dev builds leave it alone
+            // Keep `aeri:` and `ytm-rs:` links pointing at this copy; dev builds leave it alone
             // (even with YTM_UPDATE_FORCE).
             if update::installed() && !cfg!(debug_assertions) {
                 deeplink::register_protocol();
@@ -317,6 +337,10 @@ fn main() -> eframe::Result {
                 backdrop::prepare(h);
                 // eframe sets only the small icon; the taskbar button wants the big one.
                 appicon::set_window_icon(appicon::get(appicon::load(backend.data_dir())));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(window) = cc.winit_window().map(Arc::downgrade) {
+                fullscreen::set_linux_shape(move |rect| window.upgrade().is_some_and(|w| w.set_input_region(rect).is_ok()));
             }
             #[cfg(target_os = "macos")]
             if let Ok(h) = raw_window_handle::HasWindowHandle::window_handle(cc)
@@ -449,7 +473,7 @@ fn log_file_path() -> Option<std::path::PathBuf> {
     if cfg!(debug_assertions) {
         return None;
     }
-    Some(data_dir().join("ytm-rs.log"))
+    Some(data_dir().join("aeri.log"))
 }
 
 #[cfg(windows)]
@@ -466,12 +490,64 @@ fn hwnd(_: &eframe::CreationContext) -> Option<*mut std::ffi::c_void> {
     None
 }
 
+/// Makes the last run's `aeri.log` in `dir` its `aeri.prev.log`. Versions before the rename
+/// to Aeri called them `ytm-rs.log` and `ytm-rs.prev.log`: after an update the last run's is
+/// kept under the new name, and what's left of the old ones goes, so a stale one isn't sent
+/// with a bug report.
+fn keep_last_log(dir: &std::path::Path) {
+    let (log, old) = (dir.join("aeri.log"), dir.join("ytm-rs.log"));
+    let last = if log.exists() { &log } else { &old };
+    let _ = std::fs::rename(last, dir.join("aeri.prev.log"));
+    let _ = std::fs::remove_file(&old);
+    let _ = std::fs::remove_file(dir.join("ytm-rs.prev.log"));
+}
+
+/// Writes what it's given to `to` without what's the user's own: the log is attached to bug
+/// reports, which anyone can read. The home folder, often named for its owner, is `~`, and the
+/// addresses in network errors, which have the title a lyrics search was for, are left out.
+struct Private<W> {
+    to: W,
+    home: String,
+}
+
+impl<W: std::io::Write> std::io::Write for Private<W> {
+    /// The logger hands over a whole line at a time.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut line = ui::without_urls(String::from_utf8_lossy(buf).into_owned());
+        // As it is, as `{:?}` writes it, and as a file's address has it. (`/` is no one's.)
+        if self.home.len() > 1 {
+            for home in [self.home.replace('\\', "\\\\"), self.home.replace('\\', "/"), self.home.clone()] {
+                line = line.replace(&home, "~");
+            }
+        }
+        self.to.write_all(line.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.to.flush()
+    }
+}
+
+/// Only the user gets into `dir`, the app's own data folder: the listening history, the
+/// settings and the log are in it, and a home folder may be open to the computer's others.
+#[cfg(unix)]
+fn keep_private(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let set = std::fs::create_dir_all(dir).and_then(|()| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)));
+    if let Err(e) = set {
+        log::warn!("couldn't keep {} from other users: {e}", dir.display());
+    }
+}
+
 /// Log to stderr in debug builds; release builds have no console, so log to a file
 /// next to the settings (overwritten each launch).
 fn init_logging() {
     let mut builder = env_logger::Builder::from_env(
         // A test build can be made more talkative: YTM_DEFAULT_LOG=warn,ytm_rs=debug cargo build.
-        env_logger::Env::default().default_filter_or(option_env!("YTM_DEFAULT_LOG").unwrap_or("warn,ytm_rs=info")),
+        // The Discord crate warns on every failed connect, and we retry every 15 s while Discord
+        // is closed, which would bury the rest of the log.
+        env_logger::Env::default().default_filter_or(option_env!("YTM_DEFAULT_LOG").unwrap_or("warn,ytm_rs=info,discord_rich_presence=error")),
     );
     if let Some(path) = log_file_path() {
         if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -479,10 +555,11 @@ fn init_logging() {
         }
         // The last run's log too: reopening the app after a problem would otherwise wipe it.
         if std::env::var_os("YTM_LOG").is_none_or(|v| v.is_empty()) {
-            let _ = std::fs::rename(data_dir().join("ytm-rs.log"), data_dir().join("ytm-rs.prev.log"));
+            keep_last_log(&data_dir());
         }
         if let Ok(file) = std::fs::File::create(&path) {
-            builder.target(env_logger::Target::Pipe(Box::new(file)));
+            let home = directories::BaseDirs::new().map(|d| d.home_dir().to_string_lossy().into_owned());
+            builder.target(env_logger::Target::Pipe(Box::new(Private { to: file, home: home.unwrap_or_default() })));
         }
     }
     builder.init();
@@ -580,8 +657,7 @@ fn trim_heap_periodically() {
         .name("heap-trim".into())
         .spawn(|| loop {
             std::thread::sleep(std::time::Duration::from_secs(180));
-            // SAFETY: takes no pointers; glibc locks each heap while it trims it.
-            unsafe { libc::malloc_trim(0) };
+            trim::heap();
         })
         .ok();
 }
@@ -621,7 +697,7 @@ fn settle_window_system() {
         log::info!("window: X11 (XWayland), for Close to tray or Keep on top on Wayland");
         // SAFETY: nothing else is running yet (no thread has been started), so nothing
         // reads the environment while it changes. winit picks Wayland whenever
-        // WAYLAND_DISPLAY is set; GTK (the tray, the sign-in window) goes by GDK_BACKEND.
+        // WAYLAND_DISPLAY is set; GTK (the sign-in window) goes by GDK_BACKEND.
         unsafe {
             if let Some(d) = std::env::var_os("WAYLAND_DISPLAY") {
                 std::env::set_var("YTM_WAYLAND_DISPLAY", d);
@@ -655,8 +731,41 @@ pub fn data_dir() -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{saved_on, should_show_startup_dialog, startup_error_description, use_x11};
+    use super::{Private, keep_last_log, saved_on, should_show_startup_dialog, startup_error_description, use_x11};
     use std::path::Path;
+
+    #[test]
+    fn the_log_leaves_out_the_users_home_and_searches() {
+        use std::io::Write;
+        let logged = |home: &str, line: &str| {
+            let mut log = Private { to: Vec::new(), home: home.into() };
+            log.write_all(line.as_bytes()).unwrap();
+            String::from_utf8(log.to).unwrap()
+        };
+        let home = r"C:\Users\Zoë";
+        assert_eq!(logged(home, "saved C:\\Users\\Zoë\\Music\\a.opus, Zoë\n"), "saved ~\\Music\\a.opus, Zoë\n");
+        assert_eq!(logged(home, &format!("{:?}", Path::new(r"C:\Users\Zoë\a"))), r#""~\\a""#);
+        assert_eq!(logged(home, "file:///C:/Users/Zoë/a"), "file:///~/a");
+        assert_eq!(logged("/home/zoe", "open /home/zoe/.local/share: denied"), "open ~/.local/share: denied");
+        assert_eq!(logged("/home/zoe", "lrclib: timed out for url (https://a.example/s?track_name=Song)\n"), "lrclib: timed out\n");
+        assert_eq!(logged("/", "a/b"), "a/b");
+        assert_eq!(logged("", "a/b"), "a/b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_data_folder_is_the_users_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ytm-rs-test-private-{}", std::process::id()));
+        let mode = || std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        // New, and one that was open to others before.
+        super::keep_private(&dir);
+        assert_eq!(mode(), 0o700);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::keep_private(&dir);
+        assert_eq!(mode(), 0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn an_x11_window_on_wayland_only_when_wanted() {
@@ -687,8 +796,61 @@ mod tests {
     #[test]
     fn startup_error_description_includes_log_path_only_when_present() {
         assert_eq!(startup_error_description("OpenGL 2.0 required", None), "OpenGL 2.0 required");
-        let with_log = startup_error_description("OpenGL 2.0 required", Some(Path::new("/tmp/ytm-rs.log")));
+        let with_log = startup_error_description("OpenGL 2.0 required", Some(Path::new("/tmp/aeri.log")));
         assert!(with_log.contains("OpenGL 2.0 required"));
-        assert!(with_log.contains("/tmp/ytm-rs.log"));
+        assert!(with_log.contains("/tmp/aeri.log"));
+    }
+
+    /// The files in a folder that had `before` in it, once a launch has set the last log aside.
+    fn after_keep_last_log(name: &str, before: &[(&str, &str)]) -> Vec<(String, String)> {
+        let dir = std::env::temp_dir().join(format!("ytm-last-log-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in before {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        keep_last_log(&dir);
+        let mut after: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name().into_string().unwrap(), std::fs::read_to_string(e.path()).unwrap()))
+            .collect();
+        after.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        after
+    }
+
+    fn files(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect()
+    }
+
+    #[test]
+    fn no_last_log_in_a_fresh_folder() {
+        assert_eq!(after_keep_last_log("fresh", &[]), files(&[]));
+    }
+
+    #[test]
+    fn the_last_log_before_the_rename_is_kept_under_the_new_name() {
+        let after = after_keep_last_log("old", &[("ytm-rs.log", "last"), ("ytm-rs.prev.log", "before")]);
+        assert_eq!(after, files(&[("aeri.prev.log", "last")]));
+    }
+
+    #[test]
+    fn old_log_names_go_when_there_is_a_new_one() {
+        let before = [("aeri.log", "last"), ("aeri.prev.log", "before"), ("ytm-rs.log", "old"), ("ytm-rs.prev.log", "older")];
+        assert_eq!(after_keep_last_log("both", &before), files(&[("aeri.prev.log", "last")]));
+    }
+
+    #[test]
+    fn each_launch_keeps_the_last_log() {
+        let after = after_keep_last_log("later", &[("aeri.log", "last"), ("aeri.prev.log", "before")]);
+        assert_eq!(after, files(&[("aeri.prev.log", "last")]));
+    }
+
+    #[test]
+    fn keeping_the_last_log_leaves_other_files_alone() {
+        let others = [("app.ron", "settings"), ("worker.log", "sing"), ("ytm-rs.log.txt", "a copy")];
+        let after = after_keep_last_log("others", &[others[0], others[1], ("ytm-rs.log", "last"), others[2]]);
+        assert_eq!(after, files(&[("aeri.prev.log", "last"), others[0], others[1], others[2]]));
     }
 }

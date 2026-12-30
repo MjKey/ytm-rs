@@ -1,9 +1,10 @@
 name: Fork Sync & Release
 
-# Periodically checks grapedjuice/ytm-rs for BOTH the latest stable release (tracked on
-# branch `stable`) and the latest pre-release (tracked on branch `main`), merges new
-# upstream tags keeping the fork patches, builds Windows x64 installers/portables, and
-# publishes both patched releases on MjKey/ytm-rs.
+# Periodically checks grapedjuice/aeri for BOTH the latest stable release (tracked on
+# branch `stable`) and the latest pre-release (tracked on branch `main`, only when newer
+# than stable), merges new upstream tags keeping the fork patches, builds Windows x64
+# installers/portables (both `aeri-*` and legacy `ytm-rs-*` names), and publishes them
+# on MjKey/ytm-rs.
 on:
   schedule:
     - cron: "17 */2 * * *"
@@ -42,14 +43,14 @@ jobs:
           FORCE: ${{ inputs.force == true }}
         run: |
           set -euo pipefail
-          upstream_json=$(gh api "repos/grapedjuice/ytm-rs/releases?per_page=30")
+          upstream_json=$(gh api "repos/grapedjuice/aeri/releases?per_page=30")
           fork_json=$(gh api "repos/${GH_REPO}/releases?per_page=30")
           fork_tags=$(echo "$fork_json" | jq -c '[.[].tag_name]')
 
           if [ -n "$INPUT_TAG" ]; then
             rel=$(echo "$upstream_json" | jq -c --arg t "$INPUT_TAG" '.[] | select(.tag_name == $t and .draft == false)' | head -n1 || true)
             if [ -z "$rel" ]; then
-              rel=$(gh api "repos/grapedjuice/ytm-rs/releases/tags/${INPUT_TAG}" 2>/dev/null || true)
+              rel=$(gh api "repos/grapedjuice/aeri/releases/tags/${INPUT_TAG}" 2>/dev/null || true)
             fi
             if [ -z "$rel" ] || [ "$(echo "$rel" | jq -r '.draft // true')" = "true" ]; then
               echo "Upstream release '$INPUT_TAG' not found or is a draft." >&2
@@ -72,9 +73,11 @@ jobs:
           else
             candidates=$(echo "$upstream_json" | jq -c '
               [.[] | select(.draft == false)] as $all |
+              ($all | map(select(.prerelease == false)) | sort_by(.published_at // .created_at) | reverse | .[0] // null) as $stable |
+              ($all | map(select(.prerelease == true))  | sort_by(.published_at // .created_at) | reverse | .[0] // null) as $pre |
               (
-                ($all | map(select(.prerelease == false)) | sort_by(.published_at // .created_at) | reverse | .[0] // null),
-                ($all | map(select(.prerelease == true))  | sort_by(.published_at // .created_at) | reverse | .[0] // null)
+                $stable,
+                (if $pre != null and ($stable == null or (($pre.published_at // $pre.created_at) > ($stable.published_at // $stable.created_at))) then $pre else null end)
               )
               | select(. != null)
               | {
@@ -129,7 +132,7 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git fetch origin +refs/heads/*:refs/remotes/origin/* --prune
-          git remote add upstream https://github.com/grapedjuice/ytm-rs.git
+          git remote add upstream https://github.com/grapedjuice/aeri.git
           git fetch upstream --tags --force
 
           builds="[]"
@@ -159,7 +162,7 @@ jobs:
 
                 issue_title="Sync conflict on ${tag} (${branch})"
                 body=$(cat <<EOF
-          Automated merge of upstream tag \`${tag}\` from \`grapedjuice/ytm-rs\` into \`${GH_REPO}\` (branch \`${branch}\`) failed due to merge conflicts.
+          Automated merge of upstream tag \`${tag}\` from \`grapedjuice/aeri\` into \`${GH_REPO}\` (branch \`${branch}\`) failed due to merge conflicts.
 
           ### Conflicted files
           \`\`\`
@@ -180,11 +183,15 @@ jobs:
           \`\`\`
           EOF
           )
-                existing=$(gh issue list --repo "$GH_REPO" --state open --search "\"${issue_title}\" in:title" --json number --jq '.[0].number // empty')
-                if [ -n "$existing" ]; then
-                  gh issue comment "$existing" --repo "$GH_REPO" --body "$body"
+                echo "::error title=${issue_title}::Merge conflict while syncing ${tag} into ${branch}. Conflicted files: $(echo "$conflicts" | tr '\n' ' ')"
+                if existing=$(gh issue list --repo "$GH_REPO" --state open --search "\"${issue_title}\" in:title" --json number --jq '.[0].number // empty' 2>/dev/null); then
+                  if [ -n "$existing" ]; then
+                    gh issue comment "$existing" --repo "$GH_REPO" --body "$body" || true
+                  else
+                    gh issue create --repo "$GH_REPO" --title "$issue_title" --body "$body" || true
+                  fi
                 else
-                  gh issue create --repo "$GH_REPO" --title "$issue_title" --body "$body"
+                  echo "::warning::Could not open GitHub issue (issues may be disabled on ${GH_REPO})."
                 fi
                 exit 1
               fi
@@ -232,19 +239,23 @@ jobs:
         run: |
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DAppVersion=$env:VERSION" installer\ytm-rs.iss
           if ($LASTEXITCODE) { exit 1 }
+          Copy-Item "installer\Output\aeri-setup-$env:VERSION.exe" "installer\Output\ytm-rs-setup-$env:VERSION.exe" -Force
 
       - name: Build portable zip
         run: |
           $out = "installer\Output\portable"
           New-Item -ItemType Directory -Force $out | Out-Null
           Copy-Item "target\release\ytm-rs.exe", installer\portable.txt, README.md, LICENSE $out
-          & "$env:SystemRoot\System32\tar.exe" -a -c -f "installer\Output\ytm-rs-portable-$env:VERSION.zip" -C $out ytm-rs.exe portable.txt README.md LICENSE
+          & "$env:SystemRoot\System32\tar.exe" -a -c -f "installer\Output\aeri-portable-$env:VERSION.zip" -C $out ytm-rs.exe portable.txt README.md LICENSE
           if ($LASTEXITCODE) { exit 1 }
+          Copy-Item "installer\Output\aeri-portable-$env:VERSION.zip" "installer\Output\ytm-rs-portable-$env:VERSION.zip" -Force
 
       - uses: actions/upload-artifact@v5
         with:
           name: windows-x64-${{ matrix.release.tag }}
           path: |
+            installer/Output/aeri-setup-${{ env.VERSION }}.exe
+            installer/Output/aeri-portable-${{ env.VERSION }}.zip
             installer/Output/ytm-rs-setup-${{ env.VERSION }}.exe
             installer/Output/ytm-rs-portable-${{ env.VERSION }}.zip
           if-no-files-found: error
@@ -281,22 +292,24 @@ jobs:
             upstream_title=$(echo "$item" | jq -r '.upstream_title')
             build_sha=$(echo "$item" | jq -r '.build_sha')
 
-            setup="files/ytm-rs-setup-${version}.exe"
-            portable="files/ytm-rs-portable-${version}.zip"
-            [ -f "$setup" ] && [ -f "$portable" ]
+            aeri_setup="files/aeri-setup-${version}.exe"
+            aeri_portable="files/aeri-portable-${version}.zip"
+            legacy_setup="files/ytm-rs-setup-${version}.exe"
+            legacy_portable="files/ytm-rs-portable-${version}.zip"
+            [ -f "$aeri_setup" ] && [ -f "$aeri_portable" ] && [ -f "$legacy_setup" ] && [ -f "$legacy_portable" ]
 
             git fetch origin "$build_sha" || true
             git tag -f "$tag" "$build_sha"
             git push origin "refs/tags/${tag}" --force
 
-            upstream_body=$(gh release view "$tag" -R grapedjuice/ytm-rs --json body --jq '.body // ""' || true)
+            upstream_body=$(gh release view "$tag" -R grapedjuice/aeri --json body --jq '.body // ""' || true)
             {
-              echo "Patched fork build of [grapedjuice/ytm-rs ${tag}](https://github.com/grapedjuice/ytm-rs/releases/tag/${tag})."
+              echo "Patched fork build of [grapedjuice/aeri ${tag}](https://github.com/grapedjuice/aeri/releases/tag/${tag})."
               echo
               echo "**Fork additions:**"
-              echo "- Track 3-dots menu: **Not interested** (\"Не интересует\") & **Hide recommendations with this artist** (\"Скрыть рекомендации с исполнителем\")."
-              echo "- Local HTTP API on \`http://127.0.0.1:7947\` (\`/status\`, \`/like\`, \`/dislike\`, \`/hide-artist\`, \`/not-interested\`)."
-              echo "- Self-updating builds pointing to \`MjKey/ytm-rs\` releases."
+              echo "- Local HTTP API on \`http://127.0.0.1:7947\` (\`/status\`, \`/like\`, \`/dislike\`, \`/hide-artist\`, \`/not-interested\`) wired to upstream's native hide/not-interested support."
+              echo "- HTTP 403 & playback stability patches: progress-aware stream URL refresh + second-host fallback, immediate live HLS 403 refresh, signed-in API 403 retries, WASAPI transient device-reset recovery, delayed backoff stream/play-error recovery, premature-EOF guard, and autoplay radio retry."
+              echo "- Self-updating builds pointing to \`MjKey/ytm-rs\` releases (with both \`aeri-*\` and legacy \`ytm-rs-*\` asset names)."
               if [ -n "$upstream_body" ]; then
                 echo
                 echo "---"
@@ -305,16 +318,16 @@ jobs:
               fi
             } > notes.md
 
-            title="${upstream_title:-ytm-rs ${version}}"
+            title="${upstream_title:-Aeri ${version}}"
             if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
-              gh release upload "$tag" "$setup" "$portable" --repo "$GH_REPO" --clobber
+              gh release upload "$tag" "$aeri_setup" "$aeri_portable" "$legacy_setup" "$legacy_portable" --repo "$GH_REPO" --clobber
               if [ "$prerelease" = "true" ]; then
                 gh release edit "$tag" --repo "$GH_REPO" --title "$title" --notes-file notes.md --draft=false --prerelease=true
               else
                 gh release edit "$tag" --repo "$GH_REPO" --title "$title" --notes-file notes.md --draft=false --prerelease=false --latest=true
               fi
             else
-              gh release create "$tag" "$setup" "$portable" --repo "$GH_REPO" --draft --prerelease="$prerelease" --target "$build_sha" --title "$title" --notes-file notes.md
+              gh release create "$tag" "$aeri_setup" "$aeri_portable" "$legacy_setup" "$legacy_portable" --repo "$GH_REPO" --draft --prerelease="$prerelease" --target "$build_sha" --title "$title" --notes-file notes.md
               if [ "$prerelease" = "true" ]; then
                 gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease=true
               else

@@ -22,6 +22,12 @@ settings-group-listening = リスニング
 settings-group-look = 外観
 settings-group-accounts = アカウント
 settings-group-app = アプリ
+settings-group-more = その他
+settings-section-text = 文字とサイズ
+settings-section-layout = レイアウト
+settings-section-motion = 動き
+settings-section-between-songs = 曲間
+settings-section-translation = 翻訳とローマ字表記
 # Above the settings a search finds, where a category's name goes otherwise.
 settings-search-results = 検索結果
 # Sections: what's shown (Content & ratings), and light or dark and the accent (Themes).
@@ -56,6 +62,8 @@ settings-no-channel = { $name }（チャンネルなし）
 settings-another-channel = 別のチャンネル
 settings-channel-not-during-transfer = 移行中は利用できません
 settings-switching = 切り替え中…
+settings-music-premium = 自分のアカウントは YouTube Music Premium です
+settings-music-premium-desc = Music Premium でログインしていると曲の開始が遅い場合にオンにしてください。高速な内蔵プレイヤーで開始し、YouTube に拒否された場合は通常の方法で再生します。
 
 ## Playback
 
@@ -65,10 +73,25 @@ settings-pick-up-queue = 他のデバイスの再生キューを引き継ぐ
 settings-pick-up-queue-desc = この端末で何も再生していない場合、スマートフォンなどで最後に再生した再生キューを一時停止の状態で引き継ぎます。Premium が必要です。
 settings-resume-on-open = アプリを開いたときに再生を再開
 settings-resume-on-open-desc = 最後に再生していた曲を続きから再生します。サインイン時にアプリが通知領域で起動した場合も同様です。
+settings-shuffle-mode = シャッフルモード
+settings-shuffle-mode-desc = バランスはアーティストとアルバムを再生キュー全体に均等に散らします。完全ランダムはアーティストの間隔を考えない、素のランダムシャッフルです。
+settings-shuffle-mode-balanced = バランス
+settings-shuffle-mode-random = 完全ランダム
 settings-shuffle-unplayed-albums = アルバムの未再生曲のみシャッフル
 settings-shuffle-unplayed-albums-desc = アルバムの再生中にシャッフルをオンにすると、現在の再生キュー内でまだ再生が始まっていない曲だけをシャッフルします。
 settings-smart-shuffle = スマートシャッフル
-settings-smart-shuffle-desc = シャッフル中は、再生中の曲に似た曲を3曲ごとに1曲混ぜます。シャッフルをオフにすると、追加された曲は再生キューから外れます。
+settings-smart-shuffle-desc = スマートシャッフルへの切り替えを有効にし、設定した間隔で再生中の曲に似た曲を混ぜます。オフにすると追加されたおすすめ曲を取り除き、シャッフルボタンを2状態に保ちます。
+settings-shuffle-off = シャッフルをオフ
+settings-shuffle-tip-off = シャッフルをオフ（クリックでシャッフル）
+settings-shuffle-tip-off-menu = クリックでシャッフル · 右クリックでオプション
+settings-shuffle-tip-on = シャッフルをオン（クリックでオフ）
+settings-shuffle-tip-on-smart = シャッフルをオン（クリックでスマートシャッフル）
+settings-shuffle-tip-smart = スマートシャッフルをオン（クリックでオフ）
+settings-smart-shuffle-interval = スマートシャッフルの間隔
+settings-smart-shuffle-interval-desc = おすすめの曲を混ぜるまでに再生する、再生キュー内の曲数です（既定値: 3）。
+settings-smart-shuffle-interval-songs = { $count ->
+       *[other] { $count } 曲
+    }
 settings-gapless-playback = ギャップレス再生
 settings-gapless-playback-desc = アルバムやライブ音源など、連続する曲を途切れなく再生します。
 settings-crossfade-songs = 曲間をクロスフェード
@@ -86,9 +109,19 @@ settings-skip-silence-desc = 曲の後半で数秒間無音になると、次の
 settings-keep-screen-on = 再生中は画面を消さない
 settings-keep-screen-on-desc = 曲の再生中も、ミュージックビデオと同様に画面が消えないようにします。この設定にかかわらず、音楽の再生中はパソコンのスリープを防ぎます。
 settings-double-click-play = ダブルクリックで曲を再生
-settings-double-click-play-desc = 曲一覧の曲をシングルクリックすると選択し、ダブルクリックすると再生します。
+settings-double-click-play-desc = シングルクリックでは選択モードに入らず曲の行をハイライトします。再生するにはダブルクリック（またはカバーの再生アイコンをクリック）します。Ctrl+クリック、Shift+クリック、または「選択」で引き続き行を選択できます。
+settings-queue-up-next = キューへの追加を次に再生
+settings-queue-up-next-desc = キューに追加した曲を、プレイリストや自動再生の残りの曲より前に、追加した順に再生します。オフにすると、次に来る自動再生の曲の前に追加し、自動再生の曲がなければキューの最後に追加します。
+settings-keep-queued-on-play = 別の曲を再生してもキュー内の曲を残す
+settings-keep-queued-on-play-desc = 「次に再生」や「キューに追加」で足した曲を消さずに、新しいプレイリストやアルバム、曲より前に残します。
+settings-hide-disconnected-outputs = 使えない音声出力を非表示
+settings-hide-disconnected-outputs-desc = モニターがつながっていない、切断されたHDMIやDisplayPortの音声出力を隠します。
 settings-hide-explicit-songs = 露骨な表現を含む曲を非表示
 settings-hide-explicit-songs-desc = E マークの付いた曲を一覧、検索、再生キュー、自動再生から除外します。再生中の曲は最後まで流れます。
+settings-hidden-artists = 非表示のアーティスト
+settings-hidden-artists-none = 非表示のアーティストはいません。非表示にするには、アーティストページまたは曲のメニューから「アーティストを非表示」を選択します。
+settings-hidden-songs = 非表示の曲
+settings-hidden-songs-none = 非表示の曲はありません。非表示にするには、曲のメニューから「曲を非表示」を選択します。
 settings-playlist-suggestions = プレイリストのおすすめ曲
 settings-playlist-suggestions-desc = 自分のプレイリストの下に、YouTube Music がおすすめする曲を追加ボタン付きで表示します。
 settings-show-podcasts = ポッドキャストを表示
@@ -147,7 +180,8 @@ settings-couldnt-play-on = { $name } で再生できなかったため、この�
 settings-windows-default = Windows の既定
 settings-system-default = システムの既定
 settings-not-connected = { $name }（未接続）
-settings-normalization-off-desc = 曲を元の音量で再生します。「ノーマル」は曲ごとの音量をそろえ、「静か」はさらに低い音量でそろえます。
+settings-normalization-off-desc = 曲を元の音量で再生します。「ノーマル」は曲ごとの音量をそろえ、「ラウド」はさらに高い音量でそろえ、「静か」はさらに低い音量でそろえます。
+settings-normalization-loud-desc = 曲ごとの音量を高めにそろえます。ノーマルより 3 dB 大きく、音量の大きい曲は控えめに抑え、音量の小さい曲は最大 6 dB 増幅します。
 settings-normalization-normal-desc = 曲ごとの音量をそろえます。YouTube Music と同様に音量の大きい曲は抑え、音量の小さい曲は最大 6 dB 増幅します。
 settings-normalization-quiet-desc = 曲ごとの音量を低めにそろえます。音量の大きい曲をさらに抑えるため、音量の小さい曲を増幅する必要がほとんどありません。
 # After the level's description, while a song plays: what normalization does to it. { $db } is a number of decibels, such as 3.2.
@@ -190,8 +224,10 @@ settings-0-db = 0 dB
 ## Speed and effects
 
 settings-playback-speed = 再生速度とエフェクト
-settings-playback-speed-desc = 再生速度や音程を変更したり、リバーブをかけたりできます。プレーヤーバーのボタンからも操作できます。歌詞は引き続き同期されます。ytm-rs を起動するたびに初期状態に戻ります。
+settings-playback-speed-desc = 再生速度や音程を変更したり、リバーブや低音ブーストをかけたりできます。プレーヤーバーのボタンからも操作できます。歌詞は引き続き同期されます。曲ごとに記憶させたものを除き、Aeri を起動するたびに初期状態に戻ります。
 settings-speed = 速度
+settings-podcast-speed = ポッドキャストの再生速度
+settings-podcast-speed-desc = ポッドキャストのエピソードはこの速度で再生され、Aeri を再起動しても維持されます。エピソード再生中にプレーヤーバーの速度を変えると更新されます。
 settings-keep-pitch = 音程を維持
 settings-keep-pitch-desc = 音程を維持したまま再生速度を変更します。オフにすると、レコードのように再生速度に応じて音程も変わります。
 settings-transpose = キー変更（トランスポーズ）
@@ -202,12 +238,23 @@ settings-reverb-room-size = 空間の大きさ
 settings-reverb-room = 部屋
 settings-reverb-hall = ホール
 settings-reverb-big-hall = 大きなホール
+settings-bass-desc = イコライザーの上に低音を持ち上げます。聴こえるのは自分だけです。ダウンロードには適用されません。
 settings-playback-speed-jam-note = 「一緒に聴く」セッション中は通常の再生速度に戻り、全員が同じ曲を聴けるようにします。
+settings-playback-speed-phone-note = スマホで再生中です。スマホ側の速度で、これらのエフェクトなしで再生されています。このコンピューターで再生すると戻ります。
+settings-remembered-songs = 設定を記憶した曲
+settings-remembered-eq = イコライザー: { $preset }
+settings-remembered-forget = 解除
+settings-remembered-forget-all = すべて解除
+settings-remembered-count =
+    { $count ->
+        [one] { $count } 曲
+       *[other] { $count } 曲
+    }
 
-## Sources: audio sources the listener adds themselves, asked for a song before YouTube Music. ytm-rs comes with none.
+## Sources: audio sources the listener adds themselves, asked for a song before YouTube Music. Aeri comes with none.
 
 settings-sources = 音源の取得元
-settings-sources-empty = 独自の音源の取得元を追加すると、そこで利用できる曲を再生できます。ytm-rs 自体は音源の取得元を提供していません。
+settings-sources-empty = 独自の音源の取得元を追加すると、そこで利用できる曲を再生できます。Aeri 自体は音源の取得元を提供していません。
 settings-sources-note = YouTube Music よりも先に、上から順に取得元を確認します。変更は次の曲から適用されます。
 settings-sources-downloads = 追加した取得元からダウンロード
 settings-sources-downloads-desc = 追加した取得元で利用できる曲は、そこからダウンロードします。ダウンロード形式が MP3 の場合を除き、元のファイル形式のまま保存します。ロスレス音源はファイルサイズが10倍以上になることがあり、自動ダウンロードにも適用されます。
@@ -223,9 +270,10 @@ settings-source-insecure = https:// のアドレスを使用してください�
 settings-source-unreachable = 指定したアドレスに接続できませんでした。サービスが停止しているか、ネットワークまたはインターネット接続事業者によってブロックされている可能性があります。
 settings-source-not-a-source = 指定したアドレスから音源の取得元として有効な応答がありませんでした。
 settings-source-no-search = この取得元は曲の検索に対応していないため、利用できません。
-settings-source-declined = この取得元は ytm-rs からのリクエストを受け付けていません。
+settings-source-declined = この取得元は Aeri からのリクエストを受け付けていません。
 settings-source-already-added = この取得元はすでに追加されています。
 settings-source-save-failed = 音源の取得元を保存できませんでした：{ $error }
+settings-source-answered = この取得元は応答しました。
 
 ## Music videos
 
@@ -253,15 +301,20 @@ settings-skip-non-music-parts-desc = SponsorBlock のコミュニティが指定
 
 settings-romanization = ローマ字表記
 settings-romanization-desc = 日本語、韓国語、中国語、キリル文字などをラテン文字で表記します。配信元にタイミング情報がある場合は歌詞と同期します。
+settings-skip-romanization = これらの言語はローマ字表記しない
+settings-skip-romanization-desc = 歌詞の取得元がこれらの言語と判定したとき、元の文字のままにします。翻訳はそのまま使えます。
 settings-roman-only = ローマ字表記のみ表示
 settings-roman-only-desc = 各歌詞の行をローマ字表記に置き換えます。ローマ字表記がない場合は元の歌詞を表示します。
 settings-translation = 翻訳
 settings-translation-desc = 歌詞に付属する翻訳を優先します。それ以外は Unison で翻訳し、利用できない場合は Google を使います。
 settings-translate-into = 翻訳先の言語
+settings-translate-fallback = 代替の翻訳言語
+settings-translate-fallback-desc = 歌詞がすでにメインの翻訳言語である場合に使用されます。
+settings-translate-fallback-none = なし
 settings-skip-translation = 翻訳しない言語
 settings-skip-translation-desc = 配信元がこれらの言語と判定した歌詞は翻訳せず、原文を表示します。ローマ字表記は引き続き利用できます。
 settings-lyrics-look = 歌詞のスタイル
-settings-lyrics-look-desc = アプリ全体のテーマを変えずに、歌詞だけ別のテーマ（Spicy など）のスタイルで表示します。
+settings-lyrics-look-desc = アプリ全体のテーマを変えずに、歌詞だけインストール済みの別テーマのスタイルで表示します。
 settings-text-size = 文字サイズ
 settings-text-size-desc = テーマで指定されたサイズを基準に、歌詞を大きくしたり小さくしたりします。
 settings-larger = 大きく
@@ -301,7 +354,7 @@ settings-earlier = 早める
 
 settings-netease-source-desc = 曲名、アーティスト名、再生時間をもとに NetEase Cloud Music で検索します。中国語の曲に強く、中国語訳やローマ字表記が含まれていることも多いです。
 settings-lyrics-sources = 歌詞の配信元
-settings-lyrics-sources-note = 上から順に配信元を確認します。使わない配信元はオフにできます。曲ごとに別の配信元を選ぶには、歌詞の下のツールバーを使用します。
+settings-lyrics-sources-note = 上から順に配信元を確認します。使わない配信元はオフにできます。曲ごとに別の配信元を選ぶには、再生中の画面の ⋯ メニューを使用します。
 settings-lower = 下へ
 settings-higher = 上へ
 
@@ -320,10 +373,18 @@ settings-accent-coloured-controls = コントロールにアクセントカラ�
 settings-accent-coloured-controls-desc = 再生ボタンと音量スライダーを、シークバーと同じアクセントカラーで表示します。
 settings-always-show-seek-knob = シークバーのつまみを常に表示
 settings-always-show-seek-knob-desc = シークバーにつまみがあるテーマで、ポインターを合わせていなくてもつまみを表示します。
+settings-waveform-seek-bar = 波形シークバー
+settings-waveform-seek-bar-desc = 再生中の進行ラインの上に、曲全体の音量の変化を表示します。他の場所ではラインにカーソルを合わせたときに表示されます。曲のダウンロードが終わると表示されます。
+settings-quality-badge = 曲名の横に音質を表示
+settings-quality-badge-desc = 再生中画面のヘッダーではなく、曲名の横に音質バッジを表示します。
 settings-centered-search-bar = 検索バーを中央に配置
 settings-centered-search-bar-desc = 検索ボックスをナビゲーションボタンの横ではなく、上部バーの中央に配置します。
 settings-artist-column = 曲一覧にアーティスト列を表示
 settings-artist-column-desc = 幅の広い曲一覧では、曲名の下ではなく独立した列にアーティスト名を表示します。
+settings-playlist-track-numbers = プレイリストに曲番号を表示
+settings-playlist-track-numbers-desc = プレイリスト内で各曲のジャケットの左側に順番を表示します。
+settings-hide-covers = ジャケット画像を非表示
+settings-hide-covers-desc = すべてのジャケットを無地のタイルにし、画像を取得しません。背景色とアクセントカラーは曲ではなくテーマの色が使われます。
 settings-animated-background = アニメーション背景
 settings-animated-background-desc = 動く背景に対応したテーマでは、アルバムカバーが背景でゆっくり移動します。
 settings-background-speed = 背景の動く速さ
@@ -336,8 +397,14 @@ settings-brighter = 明るく
 settings-darker = 暗く
 settings-animation-speed = アニメーション速度
 settings-animation-speed-desc = ページ、メニュー、パネルの移動やフェードインの速度を調整します。歌詞は引き続き曲に同期します。100% がテーマ本来の速度です。
+settings-high-refresh = 高リフレッシュレート
+settings-high-refresh-desc = 再生とアニメーションを画面のリフレッシュレート（120 fpsなど）に合わせて動かします。ウィンドウが見えている間、消費電力が増えます。
 settings-smooth-scrolling = スムーズスクロール
 settings-smooth-scrolling-desc = マウスホイールで滑らかにスクロールします。オフにすると1目盛りごとに即座にスクロールします。タッチパッドの動作は変わりません。
+settings-always-show-scrollbars = スクロールバーを常に表示
+settings-always-show-scrollbars-desc = スクロールバーを隠すテーマでも表示します。
+settings-compact-collection-actions = プレイリストのヘッダー操作をコンパクトに
+settings-compact-collection-actions-desc = ライブラリとダウンロードをアイコンボタンにし、選択とラジオをメニューへ移し、検索ボックスと並び替えを曲一覧の上の独立した行に配置します。
 settings-rubber-band-scrolling = バウンススクロール
 settings-rubber-band-scrolling-desc = ページの上下端を越えてスクロールすると、弾むように元の位置に戻ります。オフにすると端で停止します。
 settings-flat-background = 単色の背景
@@ -345,8 +412,12 @@ settings-flat-background-desc = 各ページと再生中の画面の背景を単
 settings-flat-background-colour = 背景色
 settings-frosted-glass = すりガラス効果
 settings-frosted-glass-desc = 対応テーマではメニューやフローティングバーの背後をぼかします。オフにすると背景が少し不透明になります。
+settings-up-next-beside-lyrics = 歌詞の横に「次に再生」
+settings-up-next-beside-lyrics-desc = 再生中画面で、歌詞とキューのボタン（LとQ）を同時にオンにして、キューを歌詞の横の列に表示できます。広いウィンドウと、歌詞の横にカバーを表示するテーマが必要です。
+settings-lyrics-hide-bar = 歌詞表示中にプレーヤーバーを隠す
+settings-lyrics-hide-bar-desc = 再生中画面で歌詞を表示している間、バーを自動で隠します。ウィンドウの下端にポインターを合わせると戻ります。
 settings-classic-title-bar = クラシックタイトルバー
-settings-classic-title-bar-desc = 2.0.2 より前のウィンドウボタンの配置に戻します。切り欠きの中ではなく、右上に四角いボタンが並びます。再生中の画面のボタンとアカウントボタンもその隣に戻ります。
+settings-classic-title-bar-desc = 切り欠きの中ではなく、右上に四角いウィンドウボタンが並びます。再生中の画面のボタンとアカウントボタンもその隣に並びます。
 settings-pulse-with-the-music = 背景をビートに合わせて動かす
 settings-pulse-with-the-music-desc = 動く背景に対応したテーマでは、音楽のビートに合わせて背景が膨らむように動きます。
 settings-visualizer = ビジュアライザー
@@ -356,7 +427,7 @@ settings-dim-bright-covers-desc = アルバムカバーが明るい場合は背�
 settings-font = フォント
 settings-font-desc = アプリ全体と歌詞に適用します。使用する言語に合ったフォントなど、パソコンにインストールされているフォントを選べます。
 settings-themes = テーマ
-settings-themes-note = Better Lyrics コミュニティのテーマを移植しました。各テーマは背景、歌詞、カバー、プレーヤーバーなどアプリ全体のスタイルを変えます。上の設定はどのテーマでも使えます。
+settings-themes-included-note = 各テーマは背景・歌詞・ジャケット・プレーヤーバーなどアプリ全体の見た目を変更し、上の設定はすべてどのテーマでも機能します。Aeri にはこの 2 つが含まれており、下からさらにインストールできます。
 settings-zoom = 拡大率
 settings-zoom-desc = 全体を拡大・縮小します。Ctrl + プラス、Ctrl + マイナスでも操作できます。Ctrl + 0 で 100% に戻ります。
 settings-window-material-desc = テーマの背景を Windows 11 のマテリアルに置き換えます。
@@ -373,16 +444,19 @@ settings-pill-mini-player-desc = 試験機能です。小さなカプセル型�
 settings-pill-mini-player-desc-needs-opengl = 試験機能です。小さなカプセル型のミニプレーヤーにポインターを合わせると操作ボタンが表示されます。Vulkan ではなく OpenGL が必要です。
 settings-mini-player = ミニプレーヤー
 settings-auto-mini-player = 非アクティブ時にミニプレーヤーに切り替える
-settings-auto-mini-player-desc = 別のアプリに切り替えるとミニプレーヤーになります。ytm-rs に戻ると通常ウィンドウに戻ります。ミニプレーヤーをクリックした場合はそのまま表示します。
+settings-auto-mini-player-desc = 別のアプリに切り替えるとミニプレーヤーになります。Aeri に戻ると通常ウィンドウに戻ります。ミニプレーヤーをクリックした場合はそのまま表示します。
 settings-pill-mini-player = カプセル型ミニプレーヤー
 settings-mini-autohide = 操作ボタンを自動で隠す
 settings-mini-swipe = スワイプで画面の隅へ移動
-settings-mini-swipe-desc = ミニプレーヤーの上でタッチパッドを2本指でスワイプすると、音量調整の代わりに画面の隅へ移動します。
 settings-mini-autohide-desc = 歌詞モードでは上部バーと操作ボタンが隠れ、歌詞だけが表示されます。ミニプレーヤーにポインターを合わせると再表示されます。
+settings-mini-next-line = 次の歌詞行を表示
+settings-mini-next-line-desc = 2 行収まる場合、現在の行の下に次の行を控えめな色で表示します。
 settings-mini-translation = 歌詞の翻訳を表示
 settings-mini-translation-desc = 歌詞設定で翻訳がオンの場合、カード型では各行の下に翻訳を表示し、カプセル型では歌詞の代わりに翻訳を表示します。
 settings-mini-pill-extended = 歌詞モードでカプセルを広げたままにする
 settings-mini-pill-extended-desc = 歌詞を表示している間、ミニプレーヤーの幅をポインターを合わせたときの広さに保ち、歌詞を表示するスペースを確保します。ポインターを合わせると操作ボタンも表示されます。
+settings-mini-pill-snap = ドラッグ後に端へスナップ
+settings-mini-pill-snap-desc = 画面の角や上下端の中央付近にピルをドロップすると、その位置に吸い付きます。それ以外の場所では置いた位置にとどまります。
 settings-mini-cover-bg = カバー画像を背景にする
 settings-mini-cover-bg-desc = 曲のカバー画像をカード型ミニプレーヤーの背景全体に表示し、歌詞や操作ボタンが見やすいように暗くします。
 settings-mini-cover-blur = カバー画像のぼかし
@@ -402,7 +476,7 @@ settings-keep-on-top-wayland-restart-desc = ウィンドウの変更は次回の
 
 settings-app-icon-note-linux = アプリメニュー、ウィンドウ、通知領域のアイコンを変えます。
 settings-app-icon-note = ウィンドウ、タスクバー、通知領域、スタートメニューのアイコンを変えます。
-settings-app-icon-note-desktop = デスクトップショートカットはすべてのユーザー向けにインストールされているため、クラシックアイコンのままになります。
+settings-app-icon-note-desktop = デスクトップショートカットはすべてのユーザー向けにインストールされているため、インストール時のアイコンのままになります
 settings-app-icon = アプリアイコン
 settings-preview = プレビュー
 settings-preview-desc = タスクバーと通知領域での表示です。
@@ -421,13 +495,56 @@ settings-app-icon-warp = ワープ
 
 settings-stream-deck = Stream Deck
 settings-stream-deck-desc = この PC の Stream Deck プラグインから再生を操作できるようにします。
+settings-stream-deck-playlists = プレイリストを管理
+settings-stream-deck-playlists-desc = Stream Deck プラグインや他のコントローラーからプレイリスト一覧の取得と曲の追加を許可します。
+settings-link-phone = スマホの Aeri
+settings-link = Aeri Link
+settings-link-desc = このコンピューターか、ペアリングしたスマホで再生し、互いに操作して同期を保ちます。自宅のネットワーク上で使います。
+settings-link-pair = スマホとペアリング
+settings-link-pair-desc = スマホに入力するコードを表示します。両方とも同じネットワークに接続している必要があります。
+settings-link-show-code = コードを表示
+settings-link-paired = { $name } とペアリングしました。
+settings-link-here-now = 接続中
+settings-link-here-moment = ついさっきまで接続していました
+settings-link-here-minutes = { $count ->
+       *[other] { $count } 分前に接続していました
+    }
+settings-link-here-hours = { $count ->
+       *[other] { $count } 時間前に接続していました
+    }
+settings-link-here-days = { $count ->
+       *[other] { $count } 日前に接続していました
+    }
+settings-link-forget = 削除
+settings-link-not-forgotten = { $name } を完全に削除できなかったため、次に Aeri を起動したときにまた表示されます。
+settings-link-your-phone = あなたのスマホ
+settings-link-open-there = スマホで Aeri を開くと接続できます
+settings-link-reconnecting = 再接続中…
+settings-link-reconnecting-to = { $name } に再接続中…
+settings-link-not-moved = 音楽を { $name } に移せませんでした
+settings-link-not-back = 音楽を { $name } から戻せませんでした
+settings-link-cant-play = { $name } ではこのコンピューターのファイルを再生できません
+settings-link-their-song = { $name } にある曲
+settings-link-share-sources = 取得元を { $name } と共有
+settings-link-share-sources-desc = 取得元のアドレスを、含まれているキーごと、暗号化された接続で { $name } に送ります。
+settings-link-share-plays = 再生履歴を { $name } と共有
+settings-link-share-plays-desc = 再生履歴を暗号化された接続で { $name } に送り、向こうの履歴も受け取ります。ここでも { $name } でもオンにするまでオフのままです。一度混ざった履歴は、後から分けるのが難しいためです。
+settings-link-sync = 今すぐ同期
+settings-link-sync-desc = 変化が起きたときに任せず、今すぐ、ここで変わったものをスマホに送り、向こうで変わったものを聞きます。
+settings-link-sync-done = 同期するものをすべて確認し、スマホに伝えました。
+settings-link-share-sources-left-out = { $count ->
+       *[other] このコンピューター自体の取得元 { $count } 件は除外されます。
+    }
+settings-link-sources-added = { $count ->
+       *[other] { $name } から取得元を { $count } 件追加しました。有効ですが、ダウンロードには使われません。
+    }
 settings-lastfm-connected = 再生履歴を { $name } のプロフィールに送信しています。
-settings-lastfm-allow = ブラウザーで開いた Last.fm のページで ytm-rs を許可してください。
+settings-lastfm-allow = ブラウザーで開いた Last.fm のページで Aeri を許可してください。
 # After "Last.fm: ", when signing in wasn't allowed on that page in time.
 settings-lastfm-not-allowed = Last.fm の承認が時間内に完了しませんでした
 settings-lastfm-desc = 再生履歴を Last.fm のプロフィールに送信（スクロブル）します。
-# When this copy of ytm-rs was built without a Last.fm API key, as builds from source are.
-settings-lastfm-unavailable = この ytm-rs のビルドでは Last.fm を利用できません。
+# When this copy of Aeri was built without a Last.fm API key, as builds from source are.
+settings-lastfm-unavailable = この Aeri のビルドでは Last.fm を利用できません。
 # A notice when Last.fm no longer accepts the saved sign-in, for example after an update.
 settings-lastfm-signed-out = Last.fm からログアウトされました。スクロブルを続けるには、設定から再接続してください。
 settings-disconnect = 接続を解除
@@ -477,11 +594,13 @@ settings-hidden-home-show = 表示
 ## Window
 
 settings-window = ウィンドウ
+settings-window-on-top = ウィンドウを最前面に表示
+settings-window-on-top-desc = フルウィンドウを他のウィンドウより上に表示します。ミニプレイヤーには別の設定があります。
 settings-open-on = 起動時のページ
 settings-open-on-desc = 起動時に開くページです。「ダウンロード」以外のライブラリタブにはログインが必要です。未ログイン時はホームを開きます。
 settings-home = ホーム
-settings-close-to-tray-desc-linux = 通知領域にアイコンを表示します。× を押すとウィンドウを隠し、再生は続きます。アイコンのメニューで表示、非表示、終了を選べます。システムのメディアコントロールで曲をクリックしても戻れます。Ctrl+Q で終了します。
-settings-close-to-tray-desc = 通知領域にアイコンを表示します。× を押すとウィンドウを隠し、再生は続きます。アイコンをクリックするとウィンドウが戻ります。右クリックで表示、非表示、終了を選べます。
+settings-close-to-tray-desc-linux = 通知領域にアイコンを表示します。× を押すとウィンドウを隠し、再生は続きます。アイコンをクリックすると表示と非表示を切り替え、メニューから表示、非表示、終了を選べます。GNOME など一部のデスクトップでは、クリックでメニューが開きます。デスクトップが対応している場合、アイコン上でマウスホイールを回すと音量を変更できます。システムのメディアコントロールで曲をクリックしても戻れます。Ctrl+Q で終了します。
+settings-close-to-tray-desc = 通知領域にアイコンを表示します。× を押すとウィンドウを隠し、再生は続きます。アイコンをクリックするとウィンドウの表示と非表示を切り替えます。右クリックで表示、非表示、終了を選べます。
 settings-close-to-tray = 閉じると通知領域に格納
 settings-autostart = サインイン時に開く
 settings-autostart-desc = パソコンにサインインするとアプリを起動します。「通知領域に格納」を選ぶと、「閉じると通知領域に格納」もオンになります。
@@ -491,10 +610,9 @@ settings-autostart-minimized = 最小化
 settings-autostart-tray = 通知領域に格納
 settings-autostart-failed = 自動起動の設定を変更できませんでした：{ $error }
 settings-tray-click-plays = 通知領域のアイコンで再生 / 一時停止
-settings-tray-click-plays-desc = アイコンをクリックすると、ウィンドウを表示する代わりに、少し遅れて再生または一時停止します。ダブルクリックするか、再生できる曲がない状態でクリックするとウィンドウが表示されます。
-# Under Close to tray on Linux, when the tray icon can't work there. { $error } is what GTK said.
-settings-tray-no-gtk = 通知領域のアイコンには GTK が必要ですが、起動できませんでした（{ $error }）。
-settings-tray-no-appindicator = 通知領域のアイコンに必要な AppIndicator ライブラリがインストールされていません。Debian / Ubuntu：libayatana-appindicator3-1、Fedora：libayatana-appindicator-gtk3（Bazzite、Silverblue などのアトミック系では rpm-ostree install libayatana-appindicator-gtk3 を実行してからパソコンを再起動）、Arch：libayatana-appindicator。
+settings-tray-click-plays-desc = アイコンをクリックすると、ウィンドウの表示を切り替える代わりに、少し遅れて再生または一時停止します。ダブルクリックするか、再生できる曲がない状態でクリックすると、ウィンドウの表示が切り替わります。
+# Under Close to tray on Linux, when the desktop has no tray to put the icon in.
+settings-tray-no-host = このデスクトップにはアイコンを置く通知領域がありません。GNOME では AppIndicator 拡張機能が追加します。
 settings-song-notifications-desc = ウィンドウが最小化されている、通知領域に格納されている、または他のウィンドウの背後にあるときに新しい曲が始まると、曲名、アーティスト名、カバー画像を通知します。
 settings-song-notifications-unavailable = インストール版が必要です。Windows はスタートメニューに登録されたアプリの通知のみ表示します。
 settings-song-notifications = 曲の切り替え通知
@@ -502,7 +620,7 @@ settings-media-controls = メディアコントロール
 settings-media-controls-desc = Windows のメディアキーや音量キーで表示されるオーバーレイなど、OS のメディアコントロールに曲の情報を表示します。オフにすると、キーボードのメディアキーでアプリを操作できなくなります。
 settings-close-to-tray-restart-desc = Wayland では、通知領域に格納したウィンドウを再表示する機能は再起動後に利用できます。それまでは × を押すと最小化されます。
 settings-title-bar = タイトルバー
-settings-title-bar-desc = ウィンドウのタイトルバーとボタンを描画する方式を選びます。「自動」では、GNOME の Wayland セッションなど、デスクトップ環境がタイトルバーを描画しない場合に ytm-rs のタイトルバーを使用します。
+settings-title-bar-desc = ウィンドウのタイトルバーとボタンを描画する方式を選びます。「自動」では、GNOME の Wayland セッションなど、デスクトップ環境がタイトルバーを描画しない場合に Aeri のタイトルバーを使用します。
 settings-title-bar-restart-desc = タイトルバーの変更は次回の起動時に適用されます。
 settings-collapse-sidebar = サイドバーを折りたたむ
 settings-collapse-sidebar-desc = 狭いウィンドウ向けにサイドバーをアイコンだけにします。上部のメニューボタンでも切り替えられます。
@@ -550,6 +668,12 @@ settings-no-opus = Opus が利用できない場合
 settings-no-opus-desc = AAC しかない曲もあります。
 settings-no-opus-aac = AAC で保存
 settings-no-opus-skip = スキップ
+settings-opus-as-ogg = Opusのダウンロードを .ogg で保存
+settings-opus-as-ogg-desc = 他のプレイヤーとの互換性のため、拡張子に .opus ではなく .ogg を使います。変換は行われず、音声・カバーアート・メタデータ・歌詞はそのままです。
+settings-opus-as-ogg-prompt = 既にある .opus ファイル { $count } 件も .ogg にリネームしますか？
+settings-opus-as-ogg-rename = 今すぐリネーム
+settings-opus-as-ogg-keep = .opus のままにする
+settings-opus-as-ogg-renamed = .opus ファイル { $count } 件を .ogg にリネームしました。
 
 ## Network
 
@@ -571,11 +695,11 @@ settings-proxy = プロキシ
 settings-proxy-use-system = Windows の設定を使う
 settings-proxy-use-system-system = システムの設定を使う
 settings-proxy-off = プロキシなし
-settings-proxy-desc = 曲、歌詞、ログイン、一緒に聴く機能など、ytm-rs の通信をすべてプロキシ経由にします。
+settings-proxy-desc = 曲、歌詞、ログイン、一緒に聴く機能など、Aeri の通信をすべてプロキシ経由にします。
 settings-proxy-windows-uses = Windows は { $proxy } を使うように設定されています。
-settings-proxy-windows-none = Windows にプロキシが設定されていないため、ytm-rs は直接接続します。
+settings-proxy-windows-none = Windows にプロキシが設定されていないため、Aeri は直接接続します。
 settings-proxy-environment-sets = 環境変数で { $proxy } が設定されています。
-settings-proxy-environment-none = HTTPS_PROXY と ALL_PROXY が未設定なので、ytm-rs は直接接続します。
+settings-proxy-environment-none = HTTPS_PROXY と ALL_PROXY が未設定なので、Aeri は直接接続します。
 settings-windows-proxy = Windows のプロキシ
 settings-system-proxy = システムのプロキシ
 settings-proxy-address = プロキシアドレス
@@ -601,6 +725,18 @@ settings-proxy-timed-out = プロキシが時間内に応答しませんでし�
 settings-proxy-sign-in-refused = プロキシにユーザー名またはパスワードが拒否されました。
 settings-proxy-not-found = そのプロキシのアドレスが見つかりませんでした。
 settings-proxy-restart-desc = 新しいプロキシ設定は次回の起動時から使われます。
+settings-dns = DNS over HTTPS
+settings-dns-desc = システムDNSではなくHTTPSでサーバーのアドレスを調べます。プロキシが有効なときは無視されます。
+settings-dns-desc-macos = システムDNSではなくHTTPSでサーバーのアドレスを調べます。プロキシが有効なときは無視され、macOSではログインウィンドウはシステムDNSを使います。
+settings-dns-system = システムDNSを使う
+settings-dns-cloudflare = Cloudflare (1.1.1.1)
+settings-dns-google = Google (8.8.8.8)
+settings-dns-address = DNS-over-HTTPS URL
+settings-dns-custom-note = RFC 8484 の DNS-over-HTTPS サーバーアドレス（https://）ならどれでも使えます。
+settings-dns-not-an-address = https://1.1.1.1/dns-query のような DNS-over-HTTPS URL ではありません
+settings-dns-scheme = https:// のアドレスを使ってください
+settings-dns-no-host = アドレスにはホストが必要です
+settings-dns-restart-desc = 新しいDNS設定は次回起動時から使われます。
 
 ## Storage
 
@@ -619,6 +755,17 @@ settings-audio-cache-desc = 再生した曲をキャッシュに保存し、再�
 settings-audio-cache-limit = 再生した曲のキャッシュ上限
 # How much the songs kept on disk take up, of the most they may. { $used } and { $limit } are sizes, such as 312 MB and 2 GB.
 settings-audio-cache-used = { $used } / { $limit } 使用済み
+settings-history = 再生履歴を残す
+settings-history-desc = 再生した曲と、どこまで聴いたかを、再生統計のために記録します。Aeri Linkでスマホと共有しない限り、このコンピューターの中だけに残ります。オフにすると、新しく記録されません。
+settings-history-data = 再生履歴
+settings-clear-history = 履歴を消去
+settings-export-history = 履歴をエクスポート
+settings-history-cleared = 再生履歴を消去しました
+# { $count } is how many plays were written to the file.
+settings-history-exported = { $count ->
+    [one] 再生を { $count } 件エクスポートしました
+   *[other] 再生を { $count } 件エクスポートしました
+    }
 
 ## Keyboard shortcuts
 
@@ -664,7 +811,7 @@ settings-updates-dev-build = アップデートはインストール版とポー
 settings-checking-for-updates = アップデートを確認中…
 settings-up-to-date = 最新バージョン（{ $version }）を使用しています。
 settings-update-downloading = { $version } をダウンロード中… { $percent }%
-settings-update-ready = バージョン { $version } の準備ができました。ytm-rs を終了するとインストールされます。
+settings-update-ready = バージョン { $version } の準備ができました。Aeri を終了するとインストールされます。
 settings-update-available = バージョン { $version } が公開されました。{ $step }
 settings-update-failed = アップデートを確認できませんでした：{ $error }
 settings-update-rate-limited = GitHub がこのネットワークからのアップデート確認を制限しています。{ $minutes } 分後にもう一度お試しください。
@@ -680,7 +827,7 @@ settings-restart-to-update = 再起動してアップデート
 settings-download = ダウンロード
 settings-check-now = 今すぐ確認
 settings-another-copy = 別のインストール先
-settings-another-copy-desc = ytm-rs は { $kind } からもインストールされています。そのインストールを削除するには、{ $cmd } を実行してください。
+settings-another-copy-desc = Aeri は { $kind } からもインストールされています。そのインストールを削除するには、{ $cmd } を実行してください。
 # { $kind } above, for the copy from the .deb, the .rpm or the Arch package (install.sh stays as it is).
 settings-another-copy-deb = .deb パッケージ
 settings-another-copy-arch = Arch パッケージ
@@ -695,9 +842,9 @@ settings-copy = コピー
 settings-copy-version-tip = ダブルクリックでバージョンをコピー
 settings-version-copied = バージョンをコピーしました
 settings-log-files = ログファイル
-settings-log-files-desc = バグ報告に添付できるログファイルです。今回の起動時の ytm-rs.log と、前回の ytm-rs.prev.log が含まれます。
+settings-log-files-desc = バグ報告に添付できるログファイルです。今回の起動時の aeri.log と、前回の aeri.prev.log が含まれます。
 settings-about-lyrics-sources = Better Lyrics API: LRCLIB、QQ、KuGou、Better Lyrics TTML
-settings-about-themes-credit = Better Lyrics のテーマストアから移植。各カードに作者を記載しています。
+settings-about-themes-credit = コミュニティによって作成（多くは Better Lyrics のテーマストアから移植）。各カードに作者を記載しています
 settings-background = 背景
 settings-about-background-credit = Kawarp の移植版、MIT © Better Lyrics
 settings-fonts-and-icons = フォントとアイコン

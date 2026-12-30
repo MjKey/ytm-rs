@@ -1,5 +1,6 @@
 //! Page bodies. Every page fades and slides in when navigated to.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
@@ -7,19 +8,38 @@ use std::sync::atomic::Ordering;
 use egui::{Align2, Color32, Rect, RichText, Sense, Ui, Vec2, pos2, vec2};
 
 use super::arrive;
-use super::widgets::{self, RowOpts, card, card_sized, chip, h_scroll, h_scroll_widths, named, paint_cover, pill, shelf_arrows, shelf_header, shelf_header_action, track_row};
+use super::widgets::{self, HeaderButton, RowOpts, card, card_sized, chip, h_scroll, h_scroll_widths, named, paint_cover, pill, shelf_arrows, shelf_header, shelf_header_action, track_row};
 use super::find::{ListFind, Sort};
 use super::row_drag::{self, RowDrag};
 use super::{Action, App, LibTab, Page, Selection};
 use crate::backend::{ArtistReleaseLoad, Collection, PlaylistSort, SearchResults, SearchSection};
 use crate::model::{Card, Link, ShelfKind, Target, Track};
 use crate::theme::{self, icon};
+use crate::themes_site::{self, Sort as ThemeSort};
 use crate::ytm::{Scope, Spelling};
 
 const CARD: f32 = 180.0;
 const CARD_WIDE: f32 = 320.0;
 
+fn page_still_loading(app: &App) -> bool {
+    match &app.page {
+        Page::Playlist(id) | Page::Album(id) => app.opened(id).is_none() || app.lists.loading(id),
+        Page::Artist(id) => app.artist.as_ref().is_none_or(|a| a.id != *id),
+        Page::Search(q) => shown_results(&app.search, &app.scoped, q, app.scope_for(q)).is_none(),
+        Page::Library(LibTab::Songs) => app.opened(super::LIKED_MUSIC).is_none() || app.lists.loading(super::LIKED_MUSIC),
+        Page::Library(LibTab::History) => app.history.is_none(),
+        Page::Library(LibTab::Uploads) => app.uploads.is_none(),
+        Page::Library(LibTab::Downloads) => app.offline_playlist.is_none() && app.downloads.is_none(),
+        Page::Library(LibTab::Cached) => app.cached.is_none(),
+        _ => false,
+    }
+}
+
 pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
+    if app.scroll_to_song.as_ref().is_some_and(|(p, _)| p != &app.page) {
+        app.scroll_to_song = None;
+    }
+    widgets::set_scroll_to_song(ui.ctx(), app.scroll_to_song.as_ref().map(|(_, id)| id.as_str()));
     arrive::page(ui.ctx(), app.page_changed);
     let t = if theme::anim_off() { 1.0 } else { theme::ease_out(((now - app.page_changed) / theme::secs(0.32)) as f32) };
     let rise = app.look().app.page_rise_px * (1.0 - t);
@@ -33,7 +53,7 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
     ui.set_opacity(0.15 + 0.85 * t);
     let page = app.page.clone();
     let insets = app.page_insets;
-    if page == Page::Home && app.look().app.scrollbar_home_hidden {
+    if page == Page::Home && app.look().app.scrollbar_home_hidden && !theme::always_show_scrollbars() {
         let bar = &mut ui.spacing_mut().scroll;
         (bar.dormant_handle_opacity, bar.active_handle_opacity, bar.interact_handle_opacity) = (0.0, 0.0, 0.0);
     }
@@ -63,13 +83,20 @@ pub fn page(app: &mut App, ui: &mut Ui, now: f64) {
             Page::Album(id) | Page::Playlist(id) => collection(app, ui, id, now),
             Page::Artist(id) => artist(app, ui, id, now),
             Page::Library(tab) => library(app, ui, *tab, now),
+            Page::ListenAgain(params) => listen_again(app, ui, params, now),
             Page::Settings => {}
             Page::Transfer => super::transfer::page(app, ui, now),
             Page::Jam => super::jam::page(app, ui),
+            Page::Recap => super::recap::page(app, ui),
         }
         ui.add_space(40.0 + insets[1]);
     });
     app.page_scrolled = out.state.clamped_offset().y;
+    if app.scroll_to_song.is_some() && (widgets::scroll_to_song_consumed(ui.ctx()) || !page_still_loading(app)) {
+        app.scroll_to_song = None;
+    }
+    // Always clear the temp target once the page finishes so the queue drawer never consumes it.
+    widgets::set_scroll_to_song(ui.ctx(), None);
     selection_bar(app, ui.ctx(), &page, out.inner_rect);
     // Infinite scroll on home: fetch the next shelves when nearing the bottom.
     if page == Page::Home {
@@ -96,6 +123,7 @@ pub(super) struct Rows {
     accent: Color32,
     now: f64,
     hide_explicit: bool,
+    hiding: std::sync::Arc<super::hidden::Hidden>,
     replays: bool,
     /// A match for a transferred song is being chosen: a song row picks its song.
     pub(super) transfer_pick: bool,
@@ -108,10 +136,11 @@ impl Rows {
     pub(super) fn new(app: &App, now: f64) -> Self {
         Self {
             current: app.playing_song(),
-            playing: app.audio.status.playing.load(Ordering::Relaxed),
+            playing: app.playing(),
             accent: app.accent_color(),
             now,
             hide_explicit: app.hide_explicit,
+            hiding: app.hiding.clone(),
             replays: app.click_replays(),
             transfer_pick: app.xfer.picking.is_some(),
             artist_column: app.artist_column,
@@ -139,16 +168,18 @@ impl Rows {
         self
     }
 
-    /// `t` is listed: it isn't an explicit song while those are hidden.
+    /// `t` is listed: it isn't an explicit song while those are hidden, nor by a hidden artist.
     pub(super) fn shows(&self, t: &Track) -> bool {
-        !(self.hide_explicit && t.explicit)
+        !(self.hide_explicit && t.explicit) && !self.hiding.by_artist(t)
     }
 
     pub(super) fn opts(&self, liked: &HashSet<String>, t: &Track, number: Option<usize>, show_album: bool) -> RowOpts {
         RowOpts {
             number,
+            playlist_number: None,
             show_album,
             plays_col: t.plays.is_some(),
+            plays: None,
             dur_w: widgets::list_dur_w([t]),
             current: self.current.is(&t.id),
             playing: self.playing,
@@ -156,8 +187,10 @@ impl Rows {
             time: self.now,
             liked: liked.contains(&t.id),
             added: None,
+            smart_shuffle: false,
             pick: false,
             selected: None,
+            focused: None,
             remove: None,
             queue_remove: None,
             album_artists: false,
@@ -211,7 +244,7 @@ fn offline(app: &mut App, ui: &mut Ui) {
         let (rect, _) = ui.allocate_exact_size(vec2(56.0, 56.0), Sense::hover());
         super::vector::lucide(ui, super::vector::WIFI_OFF, rect.center(), 56.0, theme::text_dim());
         ui.add_space(18.0);
-        let heading = if crate::proxy::in_use() { crate::tr!("nav-offline-proxy") } else { crate::tr!("nav-offline") };
+        let heading = if crate::proxy::in_use() || crate::proxy::dns_active() { crate::tr!("nav-offline-proxy") } else { crate::tr!("nav-offline") };
         ui.label(RichText::new(heading).font(theme::bold(20.0)).color(theme::text()));
         ui.add_space(8.0);
         ui.add(egui::Label::new(RichText::new(super::offline_text(false)).color(theme::text_dim())).wrap());
@@ -267,7 +300,7 @@ fn play_all(find: &ListFind, page: &Page, tracks: &[Track]) -> Action {
 }
 
 fn card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<Action>) {
-    release_card_row(ui, id, title, cards, acts, false);
+    release_card_row(ui, id, title, cards, acts, false, None);
 }
 
 /// [`card_row`] with Show all at the end of its heading: whether it was clicked.
@@ -287,19 +320,22 @@ fn card_row_show_all(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &
     all
 }
 
-fn release_card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<Action>, more: bool) -> bool {
+/// [`card_row`] with a button in its heading. Returns whether the arrows reached the end,
+/// where there can be `more` to bring in, and whether the button was clicked.
+fn release_card_row(ui: &mut Ui, id: &str, title: &str, cards: &[Card], acts: &mut Vec<Action>, more: bool, button: Option<HeaderButton>) -> (bool, bool) {
     if cards.is_empty() {
-        return false;
+        return (false, false);
     }
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| shelf_header(ui, title, None, None, Some(shelf_arrows(ui, id, more))));
+    let ((l, r), clicked) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_buttons(ui, title, None, None, Some(shelf_arrows(ui, id, more)), button.as_slice(), None));
     let nudge = r as i32 - l as i32;
-    h_scroll(ui, id, nudge, cards.len(), CARD, 18.0, |ui| {
+    let reached_end = h_scroll(ui, id, nudge, cards.len(), CARD, 18.0, |ui| {
         ui.spacing_mut().item_spacing.x = 18.0;
         for (i, c) in cards.iter().enumerate() {
             arrive::item(ui, g, 1 + i, 16.0, |ui| card(ui, c, CARD, false, None, acts));
         }
-    }).1
+    }).1;
+    (reached_end, clicked.is_some())
 }
 
 /// Songs laid out in columns of `rows`, scrolling sideways (Quick picks). Clicking a
@@ -315,7 +351,7 @@ fn song_grid(ui: &mut Ui, rows_ctx: &Rows, liked: &HashSet<String>, acts: &mut V
         acts.push(Action::PlayAll(tracks.iter().copied().cloned().collect()));
     }
     let nudge = r as i32 - l as i32;
-    // Columns of about 360 that fill the width exactly, as the shelf shows whole ones only.
+    // Columns of about 360 that fill the width exactly, so the shelf rests on whole ones.
     let avail = ui.available_width();
     let cols = ((avail + 16.0) / (360.0 + 16.0)).round().max(1.0);
     let col_w = ((avail + 16.0) / cols - 16.0).max(1.0);
@@ -354,9 +390,10 @@ struct ListCtx<'a> {
     movable: bool,
     page: &'a Page,
     own: bool,
-    /// The album the rows are of: rows by just its own artists leave their artist line
-    /// out, and the rest link their credits through the album's own songs.
+    /// The album or podcast show the rows are of: rows by just its own artists (or the show)
+    /// leave their artist line out, and the rest link their credits through its own songs.
     album: Option<&'a Collection>,
+    playlist_numbers: bool,
 }
 
 /// A song is by the album's own artists (in any order), so its row needn't name them:
@@ -368,6 +405,12 @@ fn by_album_artists(song: &[Link], album: &[Link]) -> bool {
         _ => a.name.to_lowercase() == b.name.to_lowercase(),
     };
     !album.is_empty() && song.len() == album.len() && song.iter().all(|a| album.iter().any(|b| same(a, b)))
+}
+
+/// Who the rows on an album's or podcast show's page needn't name: the album's artists, or
+/// the show itself (the page's own `artists` are its channel).
+fn page_artists(c: &Collection) -> Cow<'_, [Link]> {
+    c.show().map_or(Cow::Borrowed(&c.artists), |show| Cow::Owned(vec![show]))
 }
 
 /// A row's artists: whether they're just the album's own (`album_artists`), and whether
@@ -382,7 +425,7 @@ fn row_artists(song: &[Link], album: Option<&[Link]>, column: bool) -> (bool, bo
 /// or picks it while selecting: Ctrl-click picks one song, Shift-click a run of them.
 #[allow(clippy::too_many_arguments)]
 fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], show_album: bool, number: impl Fn(usize, &Track) -> Option<usize>, cx: ListCtx, acts: &mut Vec<Action>) {
-    let ListCtx { sel, find, drag, movable, page, own, album } = cx;
+    let ListCtx { sel, find, drag, movable, page, own, album, playlist_numbers } = cx;
     let shown = find.rows(page, tracks);
     let selecting = sel.on(page);
     let plays_col = tracks.iter().any(|t| t.plays.is_some());
@@ -391,10 +434,19 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
     // aside: rows are dragged among the ones on show, then counted back in the whole list.
     let reordered = find.reordered(page);
     let movable = movable && !selecting && !find.searching(page) && !reordered;
-    let n = shown.as_ref().map_or(tracks.len(), Vec::len);
+    let n = shown.as_ref().map_or(tracks.len(), |s| s.len());
     // Rows on show changing mid-drag (find typed into) make it another list: the drag ends.
     let (drag_list, top) = (egui::Id::unique(("list", page)).with(&shown), ui.cursor().top());
+    if let Some(target_id) = widgets::scroll_to_song_target(ui)
+        && let Some(k) = (0..n).find(|&k| {
+            let i = shown.as_ref().map_or(k, |s| s[k]);
+            tracks[i].id == target_id
+        })
+    {
+        widgets::try_scroll_to_list_index(ui, top, k);
+    }
     let g = arrive::group(ui, ("list", page));
+    let own_artists = album.map(page_artists);
     widgets::visible_rows(ui, n, |ui, k| {
         let i = shown.as_ref().map_or(k, |s| s[k]);
         let t = &tracks[i];
@@ -403,10 +455,15 @@ fn list(ui: &mut Ui, rows: &Rows, liked: &HashSet<String>, tracks: &[Track], sho
         ui.push_id(&t.id, |ui| {
             // Any song can be dragged onto a playlist in the sidebar.
             row_drag::grip(ui, drag, drag_list, k, t);
-            let (album_artists, artist_col) = row_artists(&t.artists, album.map(|c| c.artists.as_slice()), rows.artist_column);
+            let (album_artists, artist_col) = row_artists(&t.artists, own_artists.as_deref(), rows.artist_column);
             let o = RowOpts {
+                playlist_number: playlist_numbers.then_some((i + 1, tracks.len())),
                 selected: selecting.then(|| sel.rows.contains(&i)),
-                remove: own.then_some(widgets::PlaylistRemove::PageRow(i)),
+                focused: Some(sel.is_focused(page, i)),
+                remove: match page {
+                    Page::Library(LibTab::Recognized) => Some(widgets::RemoveFrom::Recognized),
+                    _ => own.then_some(widgets::RemoveFrom::PageRow(i)),
+                },
                 plays_col,
                 dur_w,
                 album_artists,
@@ -453,21 +510,41 @@ fn find_tools(ui: &mut Ui, find: &mut ListFind, sel: &mut Selection, page: &Page
     // the page's height would be taken, with the row centred in it.
     ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), layout, |ui| {
         if right {
-            find_field(ui, find, sel, page, tracks);
+            find_field(ui, find, sel, page, tracks, super::find::BOX_W);
         }
         match page {
-            Page::Playlist(id) if !saved.is_empty() => saved_sort_pill(ui, find, page, id, saved, busy, sorting, acts),
-            _ => sort_pill(ui, find, page),
+            Page::Playlist(id) if !saved.is_empty() => saved_sort_pill(ui, find, page, id, saved, busy, sorting, acts, false),
+            _ => sort_pill(ui, find, page, false),
         }
         if !right {
-            find_field(ui, find, sel, page, tracks);
+            find_field(ui, find, sel, page, tracks, super::find::BOX_W);
         }
     });
 }
 
+/// The compact header's find box and Sort button, on a row of their own over the list: Sort
+/// at its right end, the box as wide as that leaves. No row at all with neither to show.
+#[allow(clippy::too_many_arguments)]
+fn find_row(ui: &mut Ui, find: &mut ListFind, sel: &mut Selection, page: &Page, tracks: &[Track], saved: &[PlaylistSort], busy: bool, sorting: bool, acts: &mut Vec<Action>) {
+    let (sorts, finds) = (!sort_options(page).is_empty() && !find.holding(page), find.shows(page, tracks));
+    if !sorts && !finds {
+        return;
+    }
+    let compact = finds && ui.available_width() < super::find::BOX_W + SORT_W;
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        match page {
+            Page::Playlist(id) if !saved.is_empty() => saved_sort_pill(ui, find, page, id, saved, busy, sorting, acts, compact),
+            _ => sort_pill(ui, find, page, compact),
+        }
+        find_field(ui, find, sel, page, tracks, f32::INFINITY);
+    });
+    ui.add_space(16.0);
+}
+
 /// What's looked for changing leaves no picks behind that can't be seen.
-fn find_field(ui: &mut Ui, find: &mut ListFind, sel: &mut Selection, page: &Page, tracks: &[Track]) {
-    if find.show(ui, page, tracks) && sel.page.as_ref() == Some(page) {
+fn find_field(ui: &mut Ui, find: &mut ListFind, sel: &mut Selection, page: &Page, tracks: &[Track], widest: f32) {
+    if find.show(ui, page, tracks, widest) && sel.page.as_ref() == Some(page) {
         sel.rows.clear();
         sel.anchor = None;
     }
@@ -489,7 +566,8 @@ fn sort_options(page: &Page) -> Vec<(Sort, &'static str)> {
         Page::Library(LibTab::Saved) => (crate::tr!("ui-recently-added"), true),
         Page::Library(LibTab::History) => (crate::tr!("ui-recently-played"), true),
         Page::Library(LibTab::Uploads) => (crate::tr!("ui-recently-added"), true),
-        Page::Library(LibTab::Downloads) => (crate::tr!("ui-newest-first"), true),
+        Page::Library(LibTab::Downloads | LibTab::Recognized) => (crate::tr!("ui-newest-first"), true),
+        Page::Library(LibTab::Cached) => (crate::tr!("ui-recently-played"), true),
         Page::Library(LibTab::Playlists | LibTab::Albums | LibTab::Artists | LibTab::Podcasts) => return vec![(Sort::Default, crate::tr!("ui-recent")), (Sort::Title, "A–Z"), (Sort::TitleDesc, "Z–A")],
         _ => return Vec::new(),
     };
@@ -502,7 +580,7 @@ fn sort_options(page: &Page) -> Vec<(Sort, &'static str)> {
 }
 
 /// A list's Sort button, with its orders in a menu. Away while the list is still coming in.
-fn sort_pill(ui: &mut Ui, find: &mut ListFind, page: &Page) {
+fn sort_pill(ui: &mut Ui, find: &mut ListFind, page: &Page, compact: bool) {
     let options = sort_options(page);
     if options.is_empty() || find.holding(page) {
         return;
@@ -512,7 +590,11 @@ fn sort_pill(ui: &mut Ui, find: &mut ListFind, page: &Page) {
         Some((_, name)) => tr!("ui-sort-by", name = *name),
         None => crate::tr!("ui-sort").to_owned(),
     };
-    let resp = pill(ui, &label, None, false);
+    let resp = if compact {
+        widgets::custom_icon_pill(ui, &label, false, |ui, c, fg| super::vector::lucide(ui, super::vector::ARROW_UP_DOWN, c, 17.0, fg))
+    } else {
+        pill(ui, &label, None, false)
+    };
     widgets::menu_popup(&resp).show(|ui| {
         widgets::menu_body(ui, 190.0);
         for (s, name) in options {
@@ -526,7 +608,7 @@ fn sort_pill(ui: &mut Ui, find: &mut ListFind, page: &Page) {
 /// Your own playlist's Sort button: YouTube Music's orders, saved to the playlist as there,
 /// which then loads again in the new order. Away while the list is still coming in.
 #[allow(clippy::too_many_arguments)]
-fn saved_sort_pill(ui: &mut Ui, find: &mut ListFind, page: &Page, id: &str, saved: &[PlaylistSort], busy: bool, sorting: bool, acts: &mut Vec<Action>) {
+fn saved_sort_pill(ui: &mut Ui, find: &mut ListFind, page: &Page, id: &str, saved: &[PlaylistSort], busy: bool, sorting: bool, acts: &mut Vec<Action>, compact: bool) {
     if find.holding(page) {
         return;
     }
@@ -540,7 +622,13 @@ fn saved_sort_pill(ui: &mut Ui, find: &mut ListFind, page: &Page, id: &str, save
         Some(s) => tr!("ui-sort-by", name = s.name.as_str()),
         None => crate::tr!("ui-sort").to_owned(),
     };
-    let resp = ui.add_enabled_ui(!busy, |ui| pill(ui, &label, None, false)).inner;
+    let resp = ui.add_enabled_ui(!busy, |ui| {
+        if compact {
+            widgets::custom_icon_pill(ui, &label, false, |ui, c, fg| super::vector::lucide(ui, super::vector::ARROW_UP_DOWN, c, 17.0, fg))
+        } else {
+            pill(ui, &label, None, false)
+        }
+    }).inner;
     widgets::menu_popup(&resp).show(|ui| {
         widgets::menu_body(ui, 190.0);
         for s in saved {
@@ -567,9 +655,11 @@ fn selectable<'a>(app: &'a App, page: &Page) -> Option<(&'a [Track], bool)> {
         }
         Page::Library(LibTab::Songs) => app.opened(super::LIKED_MUSIC).map(|o| (o.c.tracks.as_slice(), false)),
         Page::Library(LibTab::Saved) => app.opened(super::LIBRARY_SONGS).map(|o| (o.c.tracks.as_slice(), false)),
-        Page::Library(LibTab::History) => app.history.as_deref().map(|h| (h, false)),
+        Page::Library(LibTab::History) => app.history.as_ref().map(|h| (h.tracks.as_slice(), false)),
         Page::Library(LibTab::Uploads) => app.uploads.as_deref().map(|u| (u, false)),
         Page::Library(LibTab::Downloads) => app.downloads.as_deref().map(|d| (d, false)),
+        Page::Library(LibTab::Cached) => app.cached.as_deref().map(|c| (c, false)),
+        Page::Library(LibTab::Recognized) => Some((app.recognized.songs(), false)),
         _ => None,
     }
 }
@@ -582,7 +672,7 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
     let Some((tracks, own)) = selectable(app, page) else { return };
     // With a list narrowed by find, "all" is what's on show.
     let shown = app.find.rows(page, tracks);
-    let n = shown.as_ref().map_or(tracks.len(), Vec::len);
+    let n = shown.as_ref().map_or(tracks.len(), |s| s.len());
     // In the order on screen.
     let picked: Vec<Track> = match &shown {
         Some(s) => s.iter().filter(|i| app.selection.rows.contains(i)).map(|&i| tracks[i].clone()).collect(),
@@ -623,6 +713,9 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
                             if own && button(ui, crate::tr!("ui-remove-playlist"), icon::LIST_MINUS, false).clicked() {
                                 acts.push(Action::RemoveFromPlaylist(app.selection.rows.iter().copied().collect()));
                             }
+                            if matches!(page, Page::Library(LibTab::Recognized)) && button(ui, crate::tr!("ui-remove"), icon::LIST_MINUS, false).clicked() {
+                                acts.push(Action::RemoveRecognized(picked.iter().map(|t| t.id.clone()).collect()));
+                            }
                             let rate = match unlike_target {
                                 Some(target) => widgets::unlike_pill(ui, crate::tr!("ui-unlike"), wide, target),
                                 None => button(ui, crate::tr!("ui-like"), icon::HEART, false).clicked(),
@@ -646,7 +739,7 @@ fn selection_bar(app: &mut App, ctx: &egui::Context, page: &Page, area: Rect) {
         let page = page.clone();
         app.selection.start(&page);
         if !all {
-            app.selection.rows = shown.map_or_else(|| (0..n).collect(), |s| s.into_iter().collect());
+            app.selection.rows = shown.map_or_else(|| (0..n).collect(), |s| s.iter().copied().collect());
         }
     }
     if done || !acts.is_empty() {
@@ -691,35 +784,31 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
     let chip = h.chips.iter().find(|c| c.selected).map(|c| c.title.as_str());
     let mut hide_title = None;
     for (i, s) in h.shelves.iter().enumerate() {
-        if app.hidden_home.contains(&s.title) {
+        if app.hidden_home.iter().any(|t| same_home_section(t, &s.title)) {
             continue;
         }
         let mut hide = false;
         let id = format!("{:?}", ("home", i, &s.title, chip));
         let title = home_label(&s.title);
+        // For the menus of this shelf's items: no other page offers it.
+        ui.data_mut(|d| d.insert_temp(widgets::not_interested_id(), s.not_interested.clone()));
         match &s.kind {
             ShelfKind::Cards(cards) => {
-                let cards: Vec<&Card> = cards
-                    .iter()
-                    .filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t)) && !app.recommendations.hides_card(c))
-                    .collect();
+                let cards: Vec<&Card> = cards.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).collect();
                 if cards.is_empty() {
                     continue;
                 }
                 let (strap, thumb) = if s.own { (None, None) } else { (s.strapline.as_deref(), s.strap_thumb.as_deref()) };
                 if s.speed_dial {
-                    speed_dial_shelf(ui, &app.liked, &mut app.actions, &id, title, strap, thumb, &cards, widescreen, Some(&mut hide));
+                    let more = s.more.as_ref().filter(|m| m.id == crate::ytm::LISTEN_AGAIN).and_then(|m| m.params.as_deref());
+                    speed_dial_shelf(ui, &app.liked, &mut app.actions, &id, title, strap, thumb, &cards, more, widescreen, Some(&mut hide));
                 } else {
                     cards_shelf(ui, &app.liked, &mut app.actions, &id, title, strap, thumb, &cards, widescreen, Some(&mut hide));
                 }
             }
             ShelfKind::Songs { tracks, rows: n, episodes } => {
-                let visible: Vec<Track> = tracks.iter().filter(|t| !app.recommendations.hides_track(t)).cloned().collect();
-                if visible.is_empty() {
-                    continue;
-                }
                 let more = picks == Some(i) && !h.picks_loading && !h.picks_expanded;
-                if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, title, s.strapline.as_deref(), &visible, *n, !*episodes, more, Some(&mut hide)) && more {
+                if song_grid(ui, &rows, &app.liked, &mut app.actions, &id, title, s.strapline.as_deref(), tracks, *n, !*episodes, more, Some(&mut hide)) && more {
                     more_picks = tracks.last().map(|t| t.id.clone());
                 }
             }
@@ -728,6 +817,7 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
             hide_title = Some(s.title.clone());
         }
     }
+    ui.data_mut(|d| d.remove::<widgets::NotInterested>(widgets::not_interested_id()));
     if let Some(t) = hide_title {
         app.hidden_home.push(t);
     }
@@ -746,11 +836,18 @@ fn home(app: &mut App, ui: &mut Ui, now: f64) {
 /// A Home section's title as Home shows it.
 fn home_label(title: &str) -> &str {
     match title {
-        "Listen again" => tr!("nav-listen-again"),
+        "Listen again" | "Speed dial" => tr!("nav-listen-again"),
         "Quick picks" => tr!("nav-quick-picks"),
         "Your mixes" => tr!("nav-your-mixes"),
         _ => browse_label(title),
     }
+}
+
+/// Whether two section titles are one section: YouTube Music sends Listen again as Speed
+/// dial too, so hiding either hides both.
+fn same_home_section(a: &str, b: &str) -> bool {
+    let listen_again = |t: &str| matches!(t, "Listen again" | "Speed dial");
+    a == b || (listen_again(a) && listen_again(b))
 }
 
 /// Card width for a shelf entry: 16:9 widescreen (`CARD_WIDE`) for videos when enabled,
@@ -771,28 +868,54 @@ fn draw_card_row(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>, g
 /// cards render in 16:9 (`CARD_WIDE × CARD`) alongside square `CARD × CARD` cards.
 #[allow(clippy::too_many_arguments)]
 fn cards_shelf(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, thumb: Option<&str>, cards: &[&Card], widescreen: bool, hide: Option<&mut bool>) {
+    cards_shelf_buttons(ui, liked, acts, id, title, strap, thumb, cards, widescreen, &[], hide);
+}
+
+/// [`cards_shelf`] with `buttons` in its heading: which of them was clicked.
+#[allow(clippy::too_many_arguments)]
+fn cards_shelf_buttons(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, thumb: Option<&str>, cards: &[&Card], widescreen: bool, buttons: &[HeaderButton], hide: Option<&mut bool>) -> Option<usize> {
     let g = arrive::group(ui, id);
-    let (l, r) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_menu(ui, title, strap, thumb, Some(shelf_arrows(ui, id, false)), hide));
+    let ((l, r), clicked) = arrive::item(ui, g, 0, 10.0, |ui| widgets::shelf_header_buttons(ui, title, strap, thumb, Some(shelf_arrows(ui, id, false)), buttons, hide));
     let nudge = r as i32 - l as i32;
     let row: Vec<(usize, &Card, f32)> = cards.iter().enumerate().map(|(i, &c)| (i, c, card_width(c, widescreen))).collect();
     let widths: Vec<f32> = row.iter().map(|(_, _, w)| *w).collect();
     h_scroll_widths(ui, id, nudge, &widths, 18.0, |ui| draw_card_row(ui, liked, acts, g, &row));
+    clicked
+}
+
+fn speed_dial_songs(cards: &[&Card]) -> Vec<Track> {
+    cards
+        .iter()
+        .filter_map(|c| match &c.target {
+            Target::Song(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The speed dial shelf: the same cards in two rows, so a page shows twice as many. Its
-/// columns scroll sideways as one shelf, and its History opens Library › History. Its ⋮
+/// columns scroll sideways as one shelf; its Shuffle plays the shelf's songs in random
+/// order, its History opens Library › History and its More Listen again's own page. Its ⋮
 /// hides the section like any other Home shelf. On a page too wide for two rows to reach
 /// its edge the cards go in one row instead. With widescreen video cards on, a column
-/// holds two videos or two square cards, so both rows share one scroll position and every
-/// page stop is a whole column.
+/// holds two videos or two square cards, so both rows share one scroll position.
 #[allow(clippy::too_many_arguments)]
-fn speed_dial_shelf(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, thumb: Option<&str>, cards: &[&Card], widescreen: bool, hide: Option<&mut bool>) {
+fn speed_dial_shelf(ui: &mut Ui, liked: &HashSet<String>, acts: &mut Vec<Action>, id: &str, title: &str, strap: Option<&str>, thumb: Option<&str>, cards: &[&Card], more_params: Option<&str>, widescreen: bool, hide: Option<&mut bool>) {
     let g = arrive::group(ui, id);
-    let ((l, r), history) = arrive::item(ui, g, 0, 10.0, |ui| {
-        shelf_header_action(ui, title, strap, thumb, Some(shelf_arrows(ui, id, false)), Some(crate::tr!("nav-history")), hide)
+    let buttons = [
+        HeaderButton { glyph: Some(icon::SHUFFLE), ..HeaderButton::new(crate::tr!("ui-shuffle")) },
+        HeaderButton::new(crate::tr!("nav-history")),
+        HeaderButton::new(crate::tr!("player-more")),
+    ];
+    let start = usize::from(!cards.iter().any(|c| matches!(c.target, Target::Song(_))));
+    let ((l, r), clicked) = arrive::item(ui, g, 0, 10.0, |ui| {
+        widgets::shelf_header_buttons(ui, title, strap, thumb, Some(shelf_arrows(ui, id, false)), &buttons[start..], hide)
     });
-    if history {
-        acts.push(Action::Go(Page::Library(LibTab::History)));
+    match clicked.map(|i| i + start) {
+        Some(0) => acts.push(Action::Shuffle(speed_dial_songs(cards))),
+        Some(1) => acts.push(Action::Go(Page::Library(LibTab::History))),
+        Some(2) => acts.push(Action::Go(Page::ListenAgain(more_params.map(str::to_owned)))),
+        _ => {}
     }
     let nudge = r as i32 - l as i32;
     if !speed_dial_wide(cards, widescreen) {
@@ -881,6 +1004,56 @@ fn speed_dial_two_rows(widths: &[f32], full: f32, gap: f32) -> bool {
     row + 1e-3 >= edge
 }
 
+// ------------------------------------------------------------------ listen again
+
+/// Listen again's own page: every song, album and playlist to hear again, in a grid. The
+/// next page loads as the end comes near, until YouTube Music has no more.
+fn listen_again(app: &mut App, ui: &mut Ui, params: &Option<String>, now: f64) {
+    page_title(ui, crate::tr!("nav-listen-again"));
+    if !app.logged_in {
+        sign_in_prompt(app, ui);
+        return;
+    }
+    if app.listen_again.as_ref().is_none_or(|l| &l.params != params) {
+        placeholder(app, ui, now, 3, CARD);
+        return;
+    }
+    ui.add_space(14.0);
+    let rows = Rows::new(app, now);
+    let Some(l) = &app.listen_again else { return };
+    let cards: Vec<&Card> = l.cards.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).collect();
+    if cards.is_empty() && l.continuation.is_none() {
+        ui.add_space(20.0);
+        ui.label(RichText::new(crate::tr!("nav-empty")).color(theme::text_dim()));
+    }
+    let g = arrive::group(ui, "listen-again");
+    let acts = &mut app.actions;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(20.0, 22.0);
+        for (i, c) in cards.iter().enumerate() {
+            let is_liked = matches!(&c.target, Target::Song(t) if app.liked.contains(&t.id));
+            arrive::item(ui, g, i, 16.0, |ui| card(ui, c, CARD, is_liked, None, acts));
+        }
+    });
+    // While there's another page, cards still to come end the list; the next page is
+    // asked for once they're less than a screen away, one page at a time.
+    let mut load = false;
+    if l.continuation.is_some() {
+        let top = ui.cursor().top();
+        widgets::skeleton(ui, now, 1, CARD);
+        let near = Rect::from_x_y_ranges(ui.max_rect().x_range(), top - 600.0..=ui.cursor().top());
+        load = !l.loading_more && ui.is_rect_visible(near);
+    }
+    if load
+        && let Some(l) = &mut app.listen_again
+        && let Some(token) = l.continuation.clone()
+    {
+        l.loading_more = true;
+        l.used.insert(token.clone());
+        app.backend.request(crate::backend::Req::ListenAgainMore(token));
+    }
+}
+
 // ------------------------------------------------------------------ explore
 
 fn explore(app: &mut App, ui: &mut Ui, now: f64) {
@@ -890,7 +1063,8 @@ fn explore(app: &mut App, ui: &mut Ui, now: f64) {
         return;
     }
     let rows = Rows::new(app, now);
-    let Some(e) = &app.explore else { return };
+    // Out of the app while it's drawn: the charts' place can show that they load.
+    let Some(e) = app.explore.take() else { return };
     let new = if app.logged_in { crate::tr!("nav-new-releases-for-you") } else { crate::tr!("nav-new-releases") };
     // Show all where YouTube Music lists more than the row's pick of them.
     if e.new_all.len() > e.new_albums.len() {
@@ -900,13 +1074,50 @@ fn explore(app: &mut App, ui: &mut Ui, now: f64) {
     } else {
         card_row(ui, "ex-new", new, &e.new_albums, &mut app.actions);
     }
-    if !e.top.is_empty() {
-        song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", crate::tr!("nav-top-songs"), None, &e.top, 4, true, false, None);
+    let picked = charts_country_picker(ui, &e, app.charts_country.as_deref());
+    if e.asked != app.charts_country {
+        // Another country's: not shown as the picked one's while those load, or if they can't.
+        placeholder(app, ui, now, 1, CARD);
+    } else {
+        if !e.top.is_empty() {
+            song_grid(ui, &rows, &app.liked, &mut app.actions, "ex-top", crate::tr!("nav-top-songs"), None, &e.top, 4, true, false, None);
+        }
+        card_row(ui, "ex-charts", crate::tr!("nav-charts"), &e.charts, &mut app.actions);
     }
-    card_row(ui, "ex-charts", crate::tr!("nav-charts"), &e.charts, &mut app.actions);
     for g in &e.moods {
         mood_grid(ui, g, &mut app.actions);
     }
+    app.explore = Some(e);
+    if picked.is_some() {
+        app.charts_country = picked;
+        app.refresh();
+    }
+}
+
+/// The country the charts below are for, `asked` for or YouTube Music's own choice, and the
+/// others to pick from. Returns a newly picked one.
+fn charts_country_picker(ui: &mut Ui, e: &super::Explore, asked: Option<&str>) -> Option<String> {
+    let theirs = e.countries.iter().find(|c| c.1)?.0.as_str();
+    let shown = asked.filter(|_| e.asked.as_deref() != asked).unwrap_or(theirs);
+    let mut picked = None;
+    ui.add_space(26.0);
+    let btn = dropdown_button(ui, &charts_country_name(shown), 210.0, tr!("nav-charts-country")).on_hover_text(tr!("nav-charts-country"));
+    widgets::menu_popup(&btn).show(|ui| {
+        widgets::menu_body(ui, 260.0);
+        dropdown_list(ui, 320.0, |ui| {
+            for (code, _) in &e.countries {
+                if option_row(ui, &charts_country_name(code), code == shown).clicked() {
+                    picked = (code != shown).then(|| code.clone());
+                    ui.close();
+                }
+            }
+        });
+    });
+    picked
+}
+
+fn charts_country_name(code: &str) -> String {
+    if code == crate::ytm::GLOBAL { tr!("nav-charts-global").to_owned() } else { crate::i18n::country_name(code) }
 }
 
 /// Explore's Show all for new releases: every new album and single YouTube Music lists,
@@ -1546,21 +1757,30 @@ fn radio(first: &Track, mix: &Option<String>) -> Action {
 }
 
 /// A collection's total length in its largest unit plus the next one down when
-/// that is nonzero ("1 day, 3 hr"); smaller units are dropped, so seconds go
-/// from an hour up and minutes from a day up.
+/// that is nonzero ("1 hr, 23 min"), so seconds are dropped from an hour up. Hours
+/// are the largest unit: a day or more keeps its minutes ("24 hr, 45 min").
 fn collection_duration(seconds: u64) -> String {
-    let days = seconds / 86_400;
-    let hours = seconds / 3_600 % 24;
+    let hours = seconds / 3_600;
     let minutes = seconds / 60 % 60;
     let remaining_seconds = seconds % 60;
-    if days > 0 {
-        if hours > 0 { tr!("ui-duration-days-hours", days = days, hours = hours) } else { tr!("ui-duration-days", days = days) }
-    } else if seconds >= 3_600 {
+    if hours > 0 {
         if minutes > 0 { tr!("ui-duration-hours-minutes", hours = hours, minutes = minutes) } else { tr!("ui-duration-hours", hours = hours) }
     } else if seconds >= 60 {
         if remaining_seconds > 0 { tr!("ui-duration-minutes-seconds", minutes = seconds / 60, seconds = remaining_seconds) } else { tr!("ui-duration-minutes", minutes = seconds / 60) }
     } else {
         tr!("ui-duration-seconds", seconds = seconds)
+    }
+}
+
+/// The header's line under the byline: how many songs, and how long they are. A playlist's
+/// byline already has YouTube Music's own count, so only the length goes here, and only once
+/// `complete`: until then `seconds` is just the songs that have loaded. The line keeps its
+/// height meanwhile, so the page doesn't move when it comes.
+fn length_line(c: &crate::backend::Collection, seconds: u64, complete: bool) -> String {
+    match (c.count, complete) {
+        (Some(_), true) => collection_duration(seconds),
+        (Some(_), false) => " ".to_owned(),
+        (None, _) => format!("{} • {}", c.item_count(c.tracks.len() as u64), collection_duration(seconds)),
     }
 }
 
@@ -1574,9 +1794,12 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let run = app.download_runs.iter().find(|r| r.key == id).map(|r| (r.done, r.total, r.cancelled));
     // A playlist can be kept downloaded, signed in; an album doesn't change, so its Download is enough.
     let kept = app.lists.get(id).filter(|o| app.logged_in && !o.c.is_album && !crate::ytm::library_artist(id)).map(|_| app.wants_downloaded(id));
+    let phone_plays = app.phone_plays();
     let Some(o) = app.lists.get(id) else { return };
     // Sorted once all of it is here: until then it plays as it arrives.
     app.find.hold(&app.page, !o.complete);
+    // A hidden artist's own album (or a playlist of only their songs) still lists them.
+    app.find.list_own(&app.page, app.hiding.owns(if o.c.is_album { &o.c.artists } else { &[] }, o.c.tracks.iter()));
     let (c, more) = (&o.c, app.receiving(id));
     // A sort of it is under way. None starts while it loads (what's ticked may be stale) or a
     // drag is still being saved (the load after the sort would wait for it).
@@ -1589,7 +1812,9 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     let is_album = c.is_album;
     let look = &crate::preset::active();
     // Under the art, fading out down the header: one more picture, already loaded for the cover.
-    if let Some(a) = look.app.immersive_header {
+    if let Some(a) = look.app.immersive_header
+        && !crate::covers::hidden()
+    {
         let top = ui.cursor().min;
         let band = Rect::from_min_max(pos2(ui.max_rect().left(), top.y), pos2(ui.max_rect().right(), top.y + 340.0));
         // On a pale page the picture stays faint: dark text goes over it.
@@ -1609,13 +1834,23 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     ui.add_space(18.0);
     // Your own playlist's cover opens Edit playlist, where its picture changes too.
     let editable = app.logged_in && !is_album && c.owned && !matches!(id, "LM" | "SE");
-    let preview = is_album && !c.thumbs.is_empty();
+    let preview = is_album && !c.thumbs.is_empty() && !crate::covers::hidden();
     ui.horizontal_top(|ui| {
         let (img, img_resp) = ui.allocate_exact_size(Vec2::splat(232.0), if editable || preview { Sense::click() } else { Sense::hover() });
         let img = if look.app.header_art_hover != 1.0 { Rect::from_center_size(img.center(), img.size() * (1.0 + (look.app.header_art_hover - 1.0) * theme::anim_bool(ui.ctx(), "header-art-h", img_resp.hovered(), 0.2))) } else { img };
-        let [sy, sb, sa] = look.app.header_art_shadow.unwrap_or([0.0, 40.0, 0.5]);
-        widgets::soft_shadow(ui, img.translate(vec2(0.0, sy)), 10.0, sb, sa);
-        paint_cover(ui, img, &c.thumbs, theme::card_radius() + 2.0, 1.0);
+        match look.app.header_art_shadow {
+            // An empty tile is see-through: a shadow would show inside it.
+            _ if crate::covers::hidden() => {}
+            Some([sy, sb, sa]) => widgets::soft_shadow(ui, img.translate(vec2(0.0, sy)), 10.0, sb, sa),
+            // A faint close shadow under a wide, light one: the cover sits on the page
+            // without a dark halo round it. Lighter still on a pale page.
+            None => {
+                let k = if theme::light() { 0.6 } else { 1.0 };
+                widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 4.0)), 10.0, 12.0, 0.16 * k);
+                widgets::soft_shadow_placed(ui, img.translate(vec2(0.0, 14.0)), 10.0, 44.0, 0.26 * k);
+            }
+        }
+        widgets::paint_list_cover(ui, img, &c.thumbs, id, theme::card_radius() + 2.0, 1.0);
         widgets::download_veil(ui, img, theme::card_radius() + 2.0, id);
         // Over the download's veil, so the pencil isn't split by it.
         if editable {
@@ -1646,13 +1881,13 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 match &synced {
                     Some(link) => {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(kind.to_uppercase()).font(theme::semibold(12.0)).color(theme::text_dim()));
+                            ui.label(RichText::new(crate::i18n::upper(kind)).font(theme::semibold(12.0)).color(theme::text_dim()));
                             ui.add_space(4.0);
                             super::transfer::synced_tag(&app.transfer, &app.backend, ui, link, acts);
                         });
                     }
                     None => {
-                        ui.label(RichText::new(kind.to_uppercase()).font(theme::semibold(12.0)).color(theme::text_dim()));
+                        ui.label(RichText::new(crate::i18n::upper(kind)).font(theme::semibold(12.0)).color(theme::text_dim()));
                     }
                 }
                 ui.label(RichText::new(&c.title).font(theme::weighted(look.app.header_title_weight, look.app.header_title_px)).color(theme::text()));
@@ -1661,9 +1896,7 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 widgets::linked_text(ui, r.min, &c.byline(), &c.artists, theme::regular(15.0), theme::text_dim(), r.width(), acts);
                 let total_seconds: u64 = tracks.iter().filter_map(|t| t.duration).map(u64::from).sum();
                 if total_seconds > 0 {
-                    ui.label(
-                        RichText::new(format!("{} • {}", c.item_count(tracks.len() as u64), collection_duration(total_seconds))).font(theme::regular(13.5)).color(theme::text_faint()),
-                    );
+                    ui.label(RichText::new(length_line(c, total_seconds, o.complete)).font(theme::regular(13.5)).color(theme::text_faint()));
                 }
                 if let Some(d) = c.description.as_deref().filter(|d| !d.trim().is_empty()) {
                     ui.add_space(6.0);
@@ -1679,36 +1912,96 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                 }
             });
             ui.add_space(16.0);
+            let compact = app.compact_collection_actions;
+            let target = if is_album { Target::Album(id.to_owned()) } else { Target::Playlist(id.to_owned()) };
+            // Played partway and left for something else: on from the song it got
+            // to. Not from its first, which is Play's.
+            let resume_idx = (!is_album && widgets::active_state(ui, &target).is_none())
+                .then(|| app.left_lists.at(id).and_then(|at| tracks.iter().position(|t| t.id == at)).filter(|&i| i > 0))
+                .flatten();
+            let smart_ok = app.smart_shuffle_enabled && !phone_plays;
+            // Still counts as playing this playlist while a Smart shuffle recommended song plays.
+            let here = widgets::active_state(ui, &target).is_some() || (app.queue.current().is_some() && app.queue_source.as_ref() == Some(&target));
+            let mode = if here && app.queue.shuffled() {
+                if smart_ok && app.smart_shuffle { super::ShuffleState::Smart } else { super::ShuffleState::On }
+            } else {
+                super::ShuffleState::Off
+            };
             // The most these buttons take (Save to library's the widest); below that, the
-            // find box takes a line of its own.
+            // find box takes a line of its own. The compact header has it over the list.
             const BUTTONS_W: f32 = 820.0;
             let tools_w = super::find::BOX_W + if is_album { 0.0 } else { SORT_W };
-            let beside = full >= BUTTONS_W + tools_w;
+            let beside = !compact && full >= BUTTONS_W + tools_w;
             let page = &app.page;
             let (selection, find) = (&mut app.selection, &mut app.find);
             ui.horizontal(|ui| {
                 let width = if beside { full - tools_w - 16.0 } else { full };
                 ui.allocate_ui_with_layout(vec2(width, 38.0), egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
                     ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                    let target = if is_album { Target::Album(id.to_owned()) } else { Target::Playlist(id.to_owned()) };
                     play_pill(ui, acts, &target, || (!tracks.is_empty()).then(|| play_all(find, page, tracks)));
-                    // Played partway and left for something else: on from the song it got
-                    // to. Not from its first, which is Play's.
-                    if !is_album
-                        && widgets::active_state(ui, &target).is_none()
-                        && let Some(i) = app.left_lists.at(id).and_then(|at| tracks.iter().position(|t| t.id == at)).filter(|&i| i > 0)
+                    if let Some(i) = resume_idx
                         && pill(ui, crate::tr!("ui-resume"), Some(icon::HISTORY), false).on_hover_text(tr!("ui-resume-from", title = tracks[i].title.as_str())).clicked()
                     {
                         acts.push(Action::Play(tracks.clone(), i));
                     }
-                    if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() && !tracks.is_empty() {
-                        acts.push(Action::Shuffle(tracks.clone()));
+                    let shuffle_resp = match mode {
+                        super::ShuffleState::Smart => widgets::custom_pill(ui, crate::tr!("settings-smart-shuffle"), true, |ui, c, fg| super::vector::lucide(ui, super::vector::SMART_SHUFFLE, c, 17.0, fg)),
+                        super::ShuffleState::On => pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), true),
+                        super::ShuffleState::Off => pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false),
                     }
-                    if let Some(first) = tracks.first()
+                    .on_hover_text(match (mode, smart_ok) {
+                        (super::ShuffleState::Off, true) => crate::tr!("settings-shuffle-tip-off-menu"),
+                        (super::ShuffleState::Off, false) => crate::tr!("settings-shuffle-tip-off"),
+                        (super::ShuffleState::On, true) => crate::tr!("settings-shuffle-tip-on-smart"),
+                        (super::ShuffleState::On, false) => crate::tr!("settings-shuffle-tip-on"),
+                        (super::ShuffleState::Smart, _) => crate::tr!("settings-shuffle-tip-smart"),
+                    });
+                    if shuffle_resp.clicked() && !tracks.is_empty() {
+                        if here {
+                            let next = match (mode, smart_ok) {
+                                (super::ShuffleState::Off, _) => super::ShuffleState::On,
+                                (super::ShuffleState::On, true) => super::ShuffleState::Smart,
+                                (super::ShuffleState::On, false) | (super::ShuffleState::Smart, _) => super::ShuffleState::Off,
+                            };
+                            acts.push(Action::SetShuffleMode(next));
+                        } else {
+                            acts.push(Action::ShuffleWithMode(tracks.clone(), false));
+                        }
+                    }
+                    if smart_ok {
+                        widgets::context_popup(&shuffle_resp).show(|ui| {
+                            widgets::menu_body(ui, 170.0);
+                            if option_row(ui, crate::tr!("settings-shuffle-off"), mode == super::ShuffleState::Off).clicked() {
+                                if here {
+                                    acts.push(Action::SetShuffleMode(super::ShuffleState::Off));
+                                }
+                                ui.close();
+                            }
+                            if option_row(ui, crate::tr!("ui-shuffle"), mode == super::ShuffleState::On).clicked() {
+                                if here {
+                                    acts.push(Action::SetShuffleMode(super::ShuffleState::On));
+                                } else if !tracks.is_empty() {
+                                    acts.push(Action::ShuffleWithMode(tracks.clone(), false));
+                                }
+                                ui.close();
+                            }
+                            if option_row(ui, crate::tr!("settings-smart-shuffle"), mode == super::ShuffleState::Smart).clicked() {
+                                if here {
+                                    acts.push(Action::SetShuffleMode(super::ShuffleState::Smart));
+                                } else if !tracks.is_empty() {
+                                    acts.push(Action::ShuffleWithMode(tracks.clone(), true));
+                                }
+                                ui.close();
+                            }
+                        });
+                    }
+                    // From the first song listed, not one by a hidden artist before it.
+                    if !compact
+                        && let Some(first) = tracks.iter().find(|t| !find.leaves_out(page, t))
                         && pill(ui, crate::tr!("ui-radio"), Some(icon::RADIO), false).clicked() {
                             acts.push(radio(first, &c.mix));
                         }
-                    if !tracks.is_empty() {
+                    if !compact && !tracks.is_empty() {
                         select_pill(ui, selection, page);
                     }
                     // Liked Music, Episodes for later and an artist's songs in the library are the
@@ -1721,10 +2014,17 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         });
                         // Saving only applies to someone else's playlist or an album.
                         let save_id = if is_album { c.save_id.clone() } else { (!c.owned).then(|| id.to_owned()) };
-                        if let Some(save_id) = save_id
-                            && pill(ui, if saved { crate::tr!("ui-remove-library") } else { crate::tr!("ui-save-library") }, None, false).clicked() {
+                        if let Some(save_id) = save_id {
+                            let label = if saved { crate::tr!("ui-remove-library") } else { crate::tr!("ui-save-library") };
+                            let clicked = if compact {
+                                widgets::custom_icon_pill(ui, label, false, |ui, c, fg| super::vector::bookmark(ui, c, 17.0, saved, fg)).clicked()
+                            } else {
+                                pill(ui, label, None, false).clicked()
+                            };
+                            if clicked {
                                 acts.push(Action::SaveToLibrary(Target::Playlist(save_id), !saved));
                             }
+                        }
                     }
                     if let Some((.., true)) = run {
                         // Cancelled: the songs on their way finish first.
@@ -1735,10 +2035,21 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                         }
                     } else if downloaded {
                         let tip = if c.is_show() { tr!("ui-all-episodes-downloaded") } else { tr!("ui-all-downloaded") };
-                        pill(ui, crate::tr!("ui-downloaded"), Some(icon::CHECK), false).on_hover_text(tip);
-                    } else if !tracks.is_empty() && pill(ui, crate::tr!("settings-download"), Some(icon::DOWNLOAD), false).clicked() {
-                        // A whole list goes as it is; a partial one is fetched in full by the backend.
-                        acts.push(Action::DownloadMany(Some(target.clone()), c.title.clone(), o.complete.then(|| tracks.clone())));
+                        if compact {
+                            widgets::icon_pill(ui, tip, icon::CHECK, false);
+                        } else {
+                            pill(ui, crate::tr!("ui-downloaded"), Some(icon::CHECK), false).on_hover_text(tip);
+                        }
+                    } else if !tracks.is_empty() {
+                        let clicked = if compact {
+                            widgets::icon_pill(ui, crate::tr!("settings-download"), icon::DOWNLOAD, false).clicked()
+                        } else {
+                            pill(ui, crate::tr!("settings-download"), Some(icon::DOWNLOAD), false).clicked()
+                        };
+                        if clicked {
+                            // A whole list goes as it is; a partial one is fetched in full by the backend.
+                            acts.push(Action::DownloadMany(Some(target.clone()), c.title.clone(), o.complete.then(|| tracks.clone())));
+                        }
                     }
                     // Only your own playlists can be edited or deleted (mixes and others' playlists can't).
                     let own = app.logged_in && !auto && !is_album && c.owned;
@@ -1748,6 +2059,16 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     let more = widgets::more_pill(ui, crate::tr!("ui-more-options"));
                     widgets::menu_popup(&more).show(|ui| {
                         widgets::menu_body(ui, 190.0);
+                        if compact
+                            && let Some(first) = tracks.iter().find(|t| !find.leaves_out(page, t))
+                            && widgets::menu_action(ui, Some(icon::RADIO), crate::tr!("ui-radio"))
+                        {
+                            acts.push(radio(first, &c.mix));
+                        }
+                        // While selecting, the bar over the page's bottom has the way out.
+                        if compact && !tracks.is_empty() && !selection.on(page) && widgets::menu_action(ui, Some(icon::LIST_CHECKS), crate::tr!("ui-select")) {
+                            selection.start(page);
+                        }
                         if !tracks.is_empty() {
                             if widgets::menu_action(ui, Some(icon::SKIP_FORWARD), crate::tr!("player-play-next")) {
                                 acts.push(Action::QueueCollection(target.clone(), true));
@@ -1796,20 +2117,23 @@ fn collection(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
                     find_tools(ui, find, selection, page, tracks, &c.sorts, busy, sorting, acts, true);
                 }
             });
-            if !beside {
+            if !beside && !compact {
                 ui.add_space(10.0);
                 find_tools(ui, find, selection, page, tracks, &c.sorts, busy, sorting, acts, false);
             }
         });
     });
     ui.add_space(26.0);
+    if app.compact_collection_actions {
+        find_row(ui, &mut app.find, &mut app.selection, &app.page, tracks, &c.sorts, busy, sorting, acts);
+    }
     let number = |i: usize, t: &Track| is_album.then(|| t.track_nr.map_or(i + 1, |n| n as usize));
     let own = app.logged_in && c.owned && !is_album;
     // Only with all of it here and no load that would bring the old order back.
     // And in the custom order, not one of YouTube Music's sorts.
     let suggest = own && o.complete && !matches!(id, "LM" | "SE");
     let movable = own && o.complete && !app.lists.loading(id) && !matches!(id, "LM" | "SE") && c.sorts.iter().all(|s| !s.on || s.manual);
-    list(ui, &rows, &app.liked, tracks, !is_album, number, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable, page: &app.page, own, album: is_album.then_some(c) }, acts);
+    list(ui, &rows, &app.liked, tracks, !is_album, number, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable, page: &app.page, own, album: (is_album || c.is_show()).then_some(c), playlist_numbers: !is_album && !c.is_show() && app.playlist_track_numbers }, acts);
     if more {
         widgets::skeleton_rows(ui, now, 3);
     }
@@ -1865,7 +2189,7 @@ fn download_run(ui: &mut Ui, r: &crate::backend::DownloadRun, thumbs: &[crate::m
         p.rect_filled(img, theme::thumb_radius(), theme::glass_panel(0.07));
         widgets::icon_at(ui, img.center(), icon::DOWNLOAD, 20.0, theme::text_dim());
     } else {
-        paint_cover(ui, img, thumbs, theme::thumb_radius(), 1.0);
+        widgets::paint_list_cover(ui, img, thumbs, &r.key, theme::thumb_radius(), 1.0);
         widgets::download_veil(ui, img, theme::thumb_radius(), &r.key);
     }
     let close = Rect::from_center_size(pos2(rect.right() - 26.0, rect.center().y), Vec2::splat(32.0));
@@ -1893,7 +2217,18 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         placeholder(app, ui, now, 2, CARD);
         return;
     }
-    let rows = Rows::new(app, now);
+    let mut rows = Rows::new(app, now);
+    // A hidden artist's own page still lists their songs.
+    let ids = app.artist.as_ref().map(|a| super::hidden::artist_ids(id, &a.name, a.channel_id.as_deref(), &a.top)).unwrap_or_default();
+    let hidden = ids.iter().any(|id| app.hiding.artist(id));
+    if hidden {
+        rows.hiding = Default::default();
+        // Hidden from a song's menu, which knows only one of their ids: the others too.
+        if let Some(a) = app.artist.as_ref().filter(|_| !ids.iter().all(|id| app.hiding.artist(id))) {
+            let name = a.name.clone();
+            app.change_hidden(|h| h.set_artist(&ids, &name, true));
+        }
+    }
     let accent = app.accent_color();
     let Some(a) = &mut app.artist else { return };
     let subscribing = app.subscriptions.busy();
@@ -1925,7 +2260,9 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         let vis_h = (img_ratio / (w / hero_h)).min(1.0);
         let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, vis_h));
         ui.painter().rect_filled(hero, theme::corner(14.0), theme::glass_panel(0.07));
-        widgets::paint_remote(ui, &t.url, hero, theme::corner(14.0), uv, Color32::WHITE);
+        if !crate::covers::hidden() {
+            widgets::paint_remote(ui, &t.url, hero, theme::corner(14.0), uv, Color32::WHITE);
+        }
     } else {
         ui.painter().rect_filled(hero, theme::corner(14.0), theme::with_alpha(accent, 0.25));
     }
@@ -1975,6 +2312,9 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
             && ui.add_enabled_ui(!subscribing, |ui| pill(ui, if a.subscribed { crate::tr!("ui-subscribed") } else { crate::tr!("ui-subscribe") }, None, false)).inner.clicked()
         {
             acts.push(Action::Subscribe(!a.subscribed));
+        }
+        if pill(ui, if hidden { crate::tr!("ui-unhide-artist") } else { crate::tr!("ui-hide-artist") }, None, false).clicked() {
+            acts.push(Action::HideArtist { ids, name: a.name.clone(), hide: !hidden });
         }
     });
     if !top.is_empty() {
@@ -2038,16 +2378,13 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
         {
             widgets::shelf_reveal(ui.ctx(), &row_id, had);
         }
-        let reached_end = release_card_row(ui, &row_id, title, &shelf.cards, acts, more);
-        let pressed = ui.push_id(&row_id, |ui| match shelf.load {
-            ArtistReleaseLoad::Ready(_) => pill(ui, crate::tr!("nav-more-releases"), None, false).clicked(),
-            ArtistReleaseLoad::Loading(_) => {
-                ui.label(crate::tr!("ui-loading"));
-                false
-            }
-            ArtistReleaseLoad::Failed(_) => pill(ui, crate::tr!("ui-try-again"), None, false).on_hover_text(crate::tr!("nav-load-failed")).clicked(),
-            ArtistReleaseLoad::Exhausted => false,
-        }).inner;
+        let button = match shelf.load {
+            ArtistReleaseLoad::Ready(_) => Some(HeaderButton::new(crate::tr!("nav-more-releases"))),
+            ArtistReleaseLoad::Loading(_) => Some(HeaderButton { enabled: false, ..HeaderButton::new(crate::tr!("ui-loading")) }),
+            ArtistReleaseLoad::Failed(_) => Some(HeaderButton { hint: Some(crate::tr!("nav-load-failed")), ..HeaderButton::new(crate::tr!("ui-try-again")) }),
+            ArtistReleaseLoad::Exhausted => None,
+        };
+        let (reached_end, pressed) = release_card_row(ui, &row_id, title, &shelf.cards, acts, more, button);
         let had = shelf.cards.len();
         if (pressed || (more && reached_end)) && let Some(source) = shelf.start() {
             if pressed {
@@ -2062,26 +2399,25 @@ fn artist(app: &mut App, ui: &mut Ui, id: &str, now: f64) {
     // Their songs you've saved, less those hidden as explicit.
     let library: Vec<&Card> = a.library.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).collect();
     if !library.is_empty() {
-        cards_shelf(ui, &app.liked, acts, &format!("a-lib-{id}"), crate::tr!("nav-from-library"), None, None, &library, false, None);
         // All of them as one queue: the cards only play one each, and the shelf only has
         // some of them. Without the list they're on, the shelf's.
         let songs: Vec<Track> = library.iter().filter_map(|c| if let Target::Song(t) = &c.target { Some(t.clone()) } else { None }).collect();
+        let list = a.library_list.clone().map(Target::Playlist);
+        let mut buttons = Vec::new();
         if !songs.is_empty() {
-            ui.push_id(("a-lib-play", id), |ui| ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                let list = a.library_list.clone().map(Target::Playlist);
-                if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), false).clicked() {
-                    acts.push(list.clone().map_or_else(|| Action::Play(songs.clone(), 0), |l| Action::PlayCollection(l, false)));
-                }
-                if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
-                    acts.push(list.clone().map_or_else(|| Action::Shuffle(songs), |l| Action::PlayCollection(l, true)));
-                }
-                if let Some(list) = list
-                    && pill(ui, crate::tr!("nav-show-all"), None, false).clicked()
-                {
-                    acts.push(Action::Open(list));
-                }
-            }));
+            buttons.push(HeaderButton { glyph: Some(icon::PLAY), ..HeaderButton::new(crate::tr!("ui-play")) });
+            buttons.push(HeaderButton { glyph: Some(icon::SHUFFLE), ..HeaderButton::new(crate::tr!("ui-shuffle")) });
+            if list.is_some() {
+                buttons.push(HeaderButton::new(crate::tr!("nav-show-all")));
+            }
+        }
+        match (cards_shelf_buttons(ui, &app.liked, acts, &format!("a-lib-{id}"), crate::tr!("nav-from-library"), None, None, &library, false, &buttons, None), list) {
+            (Some(0), Some(list)) => acts.push(Action::PlayCollection(list, false)),
+            (Some(0), None) => acts.push(Action::Play(songs, 0)),
+            (Some(1), Some(list)) => acts.push(Action::PlayCollection(list, true)),
+            (Some(1), None) => acts.push(Action::Shuffle(songs)),
+            (Some(_), Some(list)) => acts.push(Action::Open(list)),
+            _ => {}
         }
     }
     card_row(ui, &format!("a-pl-{id}"), crate::tr!("nav-featured-on"), &a.playlists, acts);
@@ -2126,13 +2462,23 @@ fn more_link(ui: &mut Ui, label: &str) -> bool {
 
 // ------------------------------------------------------------------ library
 
+/// A page that needs the account: why, and the button to sign in.
+fn sign_in_prompt(app: &mut App, ui: &mut Ui) {
+    ui.add_space(10.0);
+    widgets::note(ui, crate::tr!("nav-library-sign-in"), egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
+    ui.add_space(12.0);
+    if pill(ui, crate::tr!("settings-sign-in-with-google"), Some(icon::CIRCLE_USER), true).clicked() {
+        app.start_sign_in(ui.ctx());
+    }
+}
+
 fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
     page_title(ui, tr!("nav-library"));
     ui.add_space(12.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        let podcasts = app.show_podcasts;
-        for t in LibTab::ALL.into_iter().filter(|t| podcasts || *t != LibTab::Podcasts) {
+        let (podcasts, kept) = (app.show_podcasts, app.audio_cache);
+        for t in LibTab::ALL.into_iter().filter(|t| t.offered(podcasts, kept)) {
             if chip(ui, t.label(), tab == t).clicked() {
                 // Tabs swap in place (no history entry); the current one refreshes.
                 if tab == t {
@@ -2145,14 +2491,8 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
         }
     });
     ui.add_space(12.0);
-    // Downloads are on this computer; the rest is the account's.
-    if !app.logged_in && tab != LibTab::Downloads {
-        ui.add_space(10.0);
-        widgets::note(ui, crate::tr!("nav-library-sign-in"), egui::TextStyle::Body.resolve(ui.style()), theme::text_dim());
-        ui.add_space(12.0);
-        if pill(ui, crate::tr!("settings-sign-in-with-google"), Some(icon::CIRCLE_USER), true).clicked() {
-            app.start_sign_in(ui.ctx());
-        }
+    if !app.logged_in && !tab.on_this_computer() {
+        sign_in_prompt(app, ui);
         return;
     }
     // `side`: the pinned and the hidden, on Library › Playlists, where playlists are pinned or hidden.
@@ -2178,9 +2518,24 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 return;
             }
             let Some(h) = &app.history else { return };
-            ui.horizontal(|ui| find_box_right(ui, &mut app.find, &mut app.selection, &app.page, h));
+            ui.horizontal(|ui| {
+                if !h.tracks.is_empty() && pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                    app.actions.push(Action::Shuffle(h.tracks.clone()));
+                }
+                find_box_right(ui, &mut app.find, &mut app.selection, &app.page, &h.tracks);
+            });
             ui.add_space(8.0);
-            list(ui, &rows, &app.liked, h, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None }, &mut app.actions);
+            list(ui, &rows, &app.liked, &h.tracks, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None, playlist_numbers: false }, &mut app.actions);
+            let mut load = false;
+            if h.pages.more() {
+                let top = ui.cursor().top();
+                widgets::skeleton(ui, now, 1, 48.0);
+                let near = Rect::from_x_y_ranges(ui.max_rect().x_range(), top - 600.0..=ui.cursor().top());
+                load = ui.is_rect_visible(near);
+            }
+            if load {
+                app.request_history_more();
+            }
         }
         LibTab::Uploads => {
             ui.horizontal(|ui| {
@@ -2210,7 +2565,34 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 ui.add_space(20.0);
                 ui.label(RichText::new(crate::tr!("nav-no-uploads")).color(theme::text_dim()));
             }
-            list(ui, &rows, &app.liked, up, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None }, &mut app.actions);
+            list(ui, &rows, &app.liked, up, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None, playlist_numbers: false }, &mut app.actions);
+        }
+        LibTab::Cached => {
+            let Some(songs) = &app.cached else {
+                placeholder(app, ui, now, 1, 48.0);
+                return;
+            };
+            if !songs.is_empty() {
+                ui.horizontal(|ui| {
+                    if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
+                        app.actions.push(play_all(&app.find, &app.page, songs));
+                    }
+                    if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                        app.actions.push(Action::Shuffle(songs.clone()));
+                    }
+                    select_pill(ui, &mut app.selection, &app.page);
+                    find_box_right(ui, &mut app.find, &mut app.selection, &app.page, songs);
+                });
+                ui.add_space(6.0);
+            }
+            widgets::note(ui, crate::tr!("nav-cached-desc"), theme::regular(13.0), theme::text_dim());
+            ui.add_space(12.0);
+            if songs.is_empty() {
+                ui.add_space(20.0);
+                ui.label(RichText::new(crate::tr!("nav-no-cached")).color(theme::text_dim()));
+                return;
+            }
+            list(ui, &rows, &app.liked, songs, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None, playlist_numbers: false }, &mut app.actions);
         }
         LibTab::Downloads => {
             if super::offline_playlists::draw(app, ui, &rows) {
@@ -2265,7 +2647,30 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 ui.label(RichText::new(crate::tr!("nav-no-downloads")).color(theme::text_dim()));
                 return;
             }
-            list(ui, &rows, &app.liked, songs, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None }, &mut app.actions);
+            list(ui, &rows, &app.liked, songs, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None, playlist_numbers: false }, &mut app.actions);
+        }
+        LibTab::Recognized => {
+            let songs = app.recognized.songs();
+            if songs.is_empty() {
+                ui.add_space(20.0);
+                ui.label(RichText::new(crate::tr!("nav-no-recognized")).color(theme::text_dim()));
+                return;
+            }
+            ui.horizontal(|ui| {
+                if pill(ui, crate::tr!("ui-play"), Some(icon::PLAY), true).clicked() {
+                    app.actions.push(play_all(&app.find, &app.page, songs));
+                }
+                if pill(ui, crate::tr!("ui-shuffle"), Some(icon::SHUFFLE), false).clicked() {
+                    app.actions.push(Action::Shuffle(songs.to_vec()));
+                }
+                select_pill(ui, &mut app.selection, &app.page);
+                if pill(ui, crate::tr!("settings-clear"), None, false).clicked() {
+                    app.dialog = Some(super::Dialog::ConfirmClearRecognized);
+                }
+                find_box_right(ui, &mut app.find, &mut app.selection, &app.page, songs);
+            });
+            ui.add_space(10.0);
+            list(ui, &rows, &app.liked, songs, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None, playlist_numbers: false }, &mut app.actions);
         }
         // Liked Music, and the songs saved to the library: kept like any playlist.
         LibTab::Songs | LibTab::Saved => {
@@ -2295,7 +2700,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 });
                 ui.add_space(10.0);
             }
-            list(ui, &rows, &app.liked, liked, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None }, &mut app.actions);
+            list(ui, &rows, &app.liked, liked, true, plain, ListCtx { sel: &mut app.selection, find: &app.find, drag: &mut app.row_drag, movable: false, page: &app.page, own: false, album: None, playlist_numbers: app.playlist_track_numbers }, &mut app.actions);
             if more {
                 widgets::skeleton_rows(ui, now, 3);
             }
@@ -2311,7 +2716,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 LibTab::Albums => &lib.albums,
                 LibTab::Artists => &lib.artists,
                 LibTab::Podcasts => &lib.podcasts,
-                LibTab::Songs | LibTab::Saved | LibTab::History | LibTab::Uploads | LibTab::Downloads => unreachable!(),
+                LibTab::Songs | LibTab::Saved | LibTab::History | LibTab::Uploads | LibTab::Downloads | LibTab::Cached | LibTab::Recognized => unreachable!(),
             };
             let page = &app.page;
             ui.horizontal(|ui| {
@@ -2319,7 +2724,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                     app.actions.push(Action::NewPlaylist(Vec::new()));
                 }
                 if !cards.is_empty() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| sort_pill(ui, &mut app.find, page));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| sort_pill(ui, &mut app.find, page, false));
                 }
             });
             ui.add_space(14.0);
@@ -2334,7 +2739,7 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
                 ui.label(RichText::new(crate::tr!("nav-empty")).color(theme::text_dim()));
             }
             let side = (tab == LibTab::Playlists).then_some((app.pinned.as_slice(), app.hidden.as_slice()));
-            let order = super::collections::pinned_first(side.map_or(&[][..], |s| s.0), cards, app.find.cards(page, cards));
+            let order = super::collections::pinned_first(side.map_or(&[][..], |s| s.0), cards, app.find.cards(page, cards).iter().copied());
             grid(ui, cards, &order, side, &mut app.actions);
         }
     }
@@ -2345,23 +2750,21 @@ fn library(app: &mut App, ui: &mut Ui, tab: LibTab, now: f64) {
 /// Settings' categories, listed in groups down the side of its sheet.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum SettingsTab {
+    #[default]
+    General,
+    Downloads,
+    Shortcuts,
+    Account,
+    Connections,
+    Themes,
+    Appearance,
+    Mini,
     Playback,
     Sound,
     Equalizer,
     Lyrics,
     Videos,
     Content,
-    Themes,
-    Appearance,
-    Mini,
-    AppIcon,
-    #[default]
-    Account,
-    Connections,
-    Discord,
-    General,
-    Downloads,
-    Shortcuts,
     Advanced,
     About,
 }
@@ -2380,8 +2783,6 @@ mod tab_icons {
     pub const SHIELD: &str = "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z";
     pub const PALETTE: &str = "M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2zM13 6.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0M17 10.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0M8 7.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0M6 12.5a.5.5 0 1 0 1 0a.5.5 0 1 0-1 0";
     pub const PAINTBRUSH: &str = "M14.622 17.897l-10.68-2.913M18.376 2.622a1 1 0 1 1 3.002 3.002L17.36 9.643a.5.5 0 0 0 0 .707l.944.944a2.41 2.41 0 0 1 0 3.408l-.944.944a.5.5 0 0 1-.707 0L8.354 7.348a.5.5 0 0 1 0-.707l.944-.944a2.41 2.41 0 0 1 3.408 0l.944.944a.5.5 0 0 0 .707 0zM9 8c-1.804 2.71-3.97 3.46-6.583 3.948a.507.507 0 0 0-.302.819l7.32 8.883a1 1 0 0 0 1.185.204C12.735 20.405 16 16.792 16 15";
-    pub const IMAGE: &str = "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM7 9a2 2 0 1 0 4 0a2 2 0 1 0-4 0M21 15l-3.086-3.086a2 2 0 0 0-2.828 0L6 21";
-    pub const GAMEPAD: &str = "M6 11h4M8 9v4M15 12h.01M18 10h.01M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z";
     pub const KEYBOARD: &str = "M10 8h.01M12 12h.01M14 8h.01M16 12h.01M18 8h.01M6 8h.01M7 16h10M8 12h.01M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z";
     pub const WRENCH: &str = "M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z";
     pub const INFO: &str = "M2 12a10 10 0 1 0 20 0a10 10 0 1 0-20 0M12 16v-4M12 8h.01";
@@ -2389,35 +2790,34 @@ mod tab_icons {
 
 impl SettingsTab {
     /// In the order they're listed.
-    pub(super) const ALL: [Self; 18] = [
+    pub(super) const ALL: [Self; 16] = [
+        Self::General,
+        Self::Downloads,
+        Self::Shortcuts,
+        Self::Account,
+        Self::Connections,
+        Self::Themes,
+        Self::Appearance,
+        Self::Mini,
         Self::Playback,
         Self::Sound,
         Self::Equalizer,
         Self::Lyrics,
         Self::Videos,
         Self::Content,
-        Self::Themes,
-        Self::Appearance,
-        Self::Mini,
-        Self::AppIcon,
-        Self::Account,
-        Self::Connections,
-        Self::Discord,
-        Self::General,
-        Self::Downloads,
-        Self::Shortcuts,
         Self::Advanced,
         Self::About,
     ];
 
     /// The categories under their group's heading.
-    fn groups() -> [(&'static str, &'static [Self]); 4] {
+    fn groups() -> [(&'static str, &'static [Self]); 5] {
         use SettingsTab::*;
         [
+            (tr!("settings-group-app"), &[General, Downloads, Shortcuts]),
+            (tr!("settings-group-accounts"), &[Account, Connections]),
+            (tr!("settings-group-look"), &[Themes, Appearance, Mini]),
             (tr!("settings-group-listening"), &[Playback, Sound, Equalizer, Lyrics, Videos, Content]),
-            (tr!("settings-group-look"), &[Themes, Appearance, Mini, AppIcon]),
-            (tr!("settings-group-accounts"), &[Account, Connections, Discord]),
-            (tr!("settings-group-app"), &[General, Downloads, Shortcuts, Advanced, About]),
+            (tr!("settings-group-more"), &[Advanced, About]),
         ]
     }
 
@@ -2432,11 +2832,8 @@ impl SettingsTab {
             Self::Themes => tr!("settings-themes"),
             Self::Appearance => tr!("settings-appearance"),
             Self::Mini => tr!("settings-mini-player"),
-            Self::AppIcon => tr!("settings-app-icon"),
             Self::Account => tr!("settings-account"),
             Self::Connections => tr!("settings-connections"),
-            // A name, as its own section has it.
-            Self::Discord => "Discord",
             Self::General => tr!("settings-general"),
             Self::Downloads => tr!("settings-downloads"),
             Self::Shortcuts => tr!("settings-keyboard-shortcuts"),
@@ -2457,10 +2854,8 @@ impl SettingsTab {
             Self::Themes => Path(tab_icons::PALETTE),
             Self::Appearance => Path(tab_icons::PAINTBRUSH),
             Self::Mini => Glyph(icon::PICTURE_IN_PICTURE),
-            Self::AppIcon => Path(tab_icons::IMAGE),
             Self::Account => Glyph(icon::CIRCLE_USER),
             Self::Connections => Glyph(icon::LINK),
-            Self::Discord => Path(tab_icons::GAMEPAD),
             Self::General => Glyph(icon::SETTINGS),
             Self::Downloads => Glyph(icon::DOWNLOAD),
             Self::Shortcuts => Path(tab_icons::KEYBOARD),
@@ -2690,7 +3085,6 @@ fn settings_header(app: &mut App, ui: &mut Ui, rect: Rect, narrow: bool) {
 fn restart_reasons(app: &App) -> Vec<&'static str> {
     use super::mini;
     use crate::renderer::{self, Renderer};
-    let dir = app.backend.data_dir();
     let opengl = renderer::active() == Renderer::OpenGl;
     let mut why = Vec::new();
     if crate::i18n::resolve(app.language.as_deref()) != crate::i18n::current() {
@@ -2701,7 +3095,7 @@ fn restart_reasons(app: &App) -> Vec<&'static str> {
     if app.close_to_tray && crate::wayland_window() {
         why.push(tr!("settings-close-to-tray-restart-desc"));
     }
-    if cfg!(target_os = "linux") && super::titlebar::Choice::load(dir).own_here() != super::titlebar::custom() && std::env::var_os("YTM_NATIVE_TITLEBAR").is_none() {
+    if cfg!(target_os = "linux") && app.titlebar_saved.own_here() != super::titlebar::custom() && std::env::var_os("YTM_NATIVE_TITLEBAR").is_none() {
         why.push(tr!("settings-title-bar-restart-desc"));
     }
     if app.wgpu_renderer != (renderer::active() == Renderer::Wgpu) {
@@ -2715,14 +3109,17 @@ fn restart_reasons(app: &App) -> Vec<&'static str> {
     if crate::wayland_session() && app.mini_x11 == crate::wayland_window() && !app.close_to_tray {
         why.push(tr!("settings-keep-on-top-wayland-restart-desc"));
     }
-    if opengl && mini::pill_saved(dir) != mini::pill_active() {
+    if opengl && app.pill_saved != mini::pill_active() {
         why.push(tr!("settings-pill-mini-player-restart-desc"));
     }
-    if opengl && crate::backdrop::supported() && crate::backdrop::load(dir) != crate::backdrop::active() {
+    if opengl && crate::backdrop::supported() && app.backdrop_saved != crate::backdrop::active() {
         why.push(tr!("settings-window-material-restart-desc"));
     }
     if app.proxy_saved != *crate::proxy::active() {
         why.push(tr!("settings-proxy-restart-desc"));
+    }
+    if app.dns_saved != *crate::dns::active() {
+        why.push(tr!("settings-dns-restart-desc"));
     }
     why
 }
@@ -2822,6 +3219,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::Playback => {
             settings_playback(app, ui);
             settings_tempo(app, ui);
+            settings_remembered(app, ui);
             settings_sources(app, ui);
         }
         SettingsTab::Sound => settings_sound(app, ui),
@@ -2830,23 +3228,28 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::Videos => settings_videos(app, ui),
         SettingsTab::Content => settings_content(app, ui),
         SettingsTab::Themes => settings_themes(app, ui),
-        SettingsTab::Appearance => settings_appearance(app, ui),
+        SettingsTab::Appearance => {
+            settings_appearance(app, ui);
+            settings_app_icon(app, ui);
+        }
         SettingsTab::Mini => settings_mini(app, ui),
-        SettingsTab::AppIcon => settings_app_icon(app, ui),
         SettingsTab::Account => settings_account(app, ui),
         SettingsTab::Connections => {
             settings_connections(app, ui);
+            super::presence::settings(app, ui);
             super::transfer::settings_section(app, ui);
         }
-        SettingsTab::Discord => super::presence::settings(app, ui),
         SettingsTab::General => {
             settings_language(app, ui);
+            settings_window(app, ui);
             settings_song_info(app, ui);
             settings_sharing(app, ui);
             settings_home(app, ui);
-            settings_window(app, ui);
         }
-        SettingsTab::Downloads => settings_downloads(app, ui),
+        SettingsTab::Downloads => {
+            settings_downloads(app, ui);
+            settings_storage(app, ui);
+        }
         SettingsTab::Shortcuts => {
             settings_section(ui, tab.label(), None, None, |ui| {
                 super::hotkeys::settings_rows(app, ui, &[crate::hotkeys::Cmd::OpenSettings]);
@@ -2857,8 +3260,6 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         SettingsTab::Advanced => {
             settings_advanced(app, ui);
             settings_section(ui, tr!("settings-network"), None, None, |ui| network(app, ui));
-            // Last, as most apps keep it.
-            settings_storage(app, ui);
         }
         SettingsTab::About => {
             settings_updates(app, ui);
@@ -2986,6 +3387,16 @@ fn settings_account(app: &mut App, ui: &mut Ui) {
                     channel_picker(app, ui);
                 });
             }
+            divider(ui);
+            setting_row(ui, tr!("settings-music-premium"), Some(tr!("settings-music-premium-desc")), |ui| {
+                if toggle(ui, &mut app.music_premium, tr!("settings-music-premium")).changed() {
+                    app.backend.set_music_premium(app.music_premium);
+                    // Turned on: the signed-in player gets ready for the songs it now plays.
+                    if app.music_premium {
+                        app.backend.warm_signed_in();
+                    }
+                }
+            });
         } else {
             setting_row(ui, tr!("settings-not-signed-in"), Some(tr!("settings-not-signed-in-desc")), |ui| {
                 if busy {
@@ -3089,20 +3500,77 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.resume_on_open, tr!("settings-resume-on-open"));
         });
         divider(ui);
+        let title = tr!("settings-shuffle-mode");
+        setting_row(ui, title, Some(tr!("settings-shuffle-mode-desc")), |ui| {
+            let btn = dropdown_button(ui, app.shuffle_mode.label(), 160.0, title);
+            widgets::menu_popup(&btn).show(|ui| {
+                widgets::menu_body(ui, 160.0);
+                for mode in super::ShuffleMode::ALL {
+                    if option_row(ui, mode.label(), mode == app.shuffle_mode).clicked() {
+                        app.shuffle_mode = mode;
+                        app.queue.shuffle_mode = mode;
+                        ui.close();
+                    }
+                }
+            });
+        });
+        divider(ui);
         setting_row(ui, tr!("settings-shuffle-unplayed-albums"), Some(tr!("settings-shuffle-unplayed-albums-desc")), |ui| {
             toggle(ui, &mut app.shuffle_unplayed_albums, tr!("settings-shuffle-unplayed-albums"));
         });
         divider(ui);
         setting_row(ui, tr!("settings-smart-shuffle"), Some(tr!("settings-smart-shuffle-desc")), |ui| {
-            if toggle(ui, &mut app.smart_shuffle, tr!("settings-smart-shuffle")).changed() {
-                if app.smart_shuffle {
-                    app.smart_mix();
-                } else {
-                    app.queue.drop_mixed();
-                }
+            if toggle(ui, &mut app.smart_shuffle_enabled, tr!("settings-smart-shuffle")).changed() && !app.smart_shuffle_enabled {
+                app.smart_shuffle = false;
+                app.queue.drop_mixed();
             }
         });
+        if app.smart_shuffle_enabled {
+            divider(ui);
+            setting_row(ui, tr!("settings-smart-shuffle-interval"), Some(tr!("settings-smart-shuffle-interval-desc")), |ui| {
+                let mut changed = false;
+                ui.spacing_mut().item_spacing.x = 6.0;
+                // `setting_row` lays controls out right-to-left, so emit `+`, label, then `−`.
+                if ui.add_enabled(app.smart_shuffle_every < 10, egui::Button::new("+").min_size(vec2(28.0, 28.0))).clicked() {
+                    app.smart_shuffle_every = (app.smart_shuffle_every + 1).min(10);
+                    changed = true;
+                }
+                let label = tr!("settings-smart-shuffle-interval-songs", count = app.smart_shuffle_every);
+                ui.label(egui::RichText::new(label).font(theme::semibold(13.0)).color(theme::text()));
+                if ui.add_enabled(app.smart_shuffle_every > 1, egui::Button::new("−").min_size(vec2(28.0, 28.0))).clicked() {
+                    app.smart_shuffle_every = app.smart_shuffle_every.saturating_sub(1).max(1);
+                    changed = true;
+                }
+                if changed && app.smart_shuffle && app.queue.shuffled() {
+                    app.queue.drop_mixed();
+                    app.smart_mix();
+                }
+            });
+        }
         divider(ui);
+        setting_row(ui, tr!("settings-keep-screen-on"), Some(tr!("settings-keep-screen-on-desc")), |ui| {
+            toggle(ui, &mut app.keep_screen_on, tr!("settings-keep-screen-on"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-double-click-play"), Some(tr!("settings-double-click-play-desc")), |ui| {
+            toggle(ui, &mut app.double_click_to_play, tr!("settings-double-click-play"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-queue-up-next"), Some(tr!("settings-queue-up-next-desc")), |ui| {
+            toggle(ui, &mut app.queue_up_next, tr!("settings-queue-up-next"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-keep-queued-on-play"), Some(tr!("settings-keep-queued-on-play-desc")), |ui| {
+            toggle(ui, &mut app.keep_queued_on_play, tr!("settings-keep-queued-on-play"));
+        });
+        if cfg!(target_os = "linux") {
+            divider(ui);
+            setting_row(ui, tr!("settings-hide-disconnected-outputs"), Some(tr!("settings-hide-disconnected-outputs-desc")), |ui| {
+                toggle(ui, &mut app.hide_disconnected_outputs, tr!("settings-hide-disconnected-outputs"));
+            });
+        }
+    });
+    settings_section(ui, tr!("settings-section-between-songs"), None, None, |ui| {
         // Off (and shown off) while crossfade is on: songs overlap rather than chaining end to end.
         ui.add_enabled_ui(!app.crossfade, |ui| {
             setting_row(ui, tr!("settings-gapless-playback"), Some(tr!("settings-gapless-playback-desc")), |ui| {
@@ -3152,14 +3620,6 @@ fn settings_playback(app: &mut App, ui: &mut Ui) {
                 app.audio.set_skip_silence(app.skip_silence);
             }
         });
-        divider(ui);
-        setting_row(ui, tr!("settings-keep-screen-on"), Some(tr!("settings-keep-screen-on-desc")), |ui| {
-            toggle(ui, &mut app.keep_screen_on, tr!("settings-keep-screen-on"));
-        });
-        divider(ui);
-        setting_row(ui, tr!("settings-double-click-play"), Some(tr!("settings-double-click-play-desc")), |ui| {
-            toggle(ui, &mut app.double_click_to_play, tr!("settings-double-click-play"));
-        });
     });
 }
 
@@ -3196,17 +3656,23 @@ fn source_error(e: crate::sources::AddError) -> &'static str {
 
 /// The user's sources, a row each in the order they're asked: its name and the host
 /// it's on (never the rest of its address, which can hold a token), with its switch and
-/// the buttons that move and remove it.
-fn source_rows(ui: &mut Ui, list: &[crate::sources::UserSource]) -> Option<SourceChange> {
-    let mut change = None;
+/// the buttons that move, remove and test it, and under it what `test` found, if that's
+/// the one tested. The change asked for, and which one is to be tested.
+fn source_rows(ui: &mut Ui, list: &[crate::sources::UserSource], test: &super::SourceTest) -> (Option<SourceChange>, Option<usize>) {
+    let (mut change, mut try_out) = (None, None);
+    let testing = matches!(test, Some((_, None)));
     for (i, s) in list.iter().enumerate() {
-        setting_row_wide(ui, &s.name, Some(&s.host()), 260.0, |ui| {
+        let row = setting_row_response(ui, &s.name, Some(&s.host()), 320.0, |ui| {
             let mut on = s.enabled;
             if toggle(ui, &mut on, &s.name).changed() {
                 change = Some(SourceChange::Switch(i, on));
             }
             if pill(ui, tr!("ui-remove"), None, false).clicked() {
                 change = Some(SourceChange::Remove(i));
+            }
+            // One at a time.
+            if ui.add_enabled_ui(!testing, |ui| pill(ui, tr!("settings-test"), None, false)).inner.clicked() {
+                try_out = Some(i);
             }
             if ui.add_enabled(i + 1 < list.len(), egui::Button::new("↓").min_size(vec2(28.0, 24.0))).on_hover_text(tr!("settings-lower")).clicked() {
                 change = Some(SourceChange::Swap(i, i + 1));
@@ -3215,14 +3681,28 @@ fn source_rows(ui: &mut Ui, list: &[crate::sources::UserSource]) -> Option<Sourc
                 change = Some(SourceChange::Swap(i, i - 1));
             }
         });
+        if let (Some(_), Some((_, found))) = (row, test.as_ref().filter(|(url, _)| *url == s.url)) {
+            let (text, color) = match found {
+                None => (tr!("settings-checking"), theme::text_dim()),
+                Some(Ok(())) => (tr!("settings-source-answered"), theme::text_dim()),
+                Some(Err(e)) => (source_error(*e), theme::RED),
+            };
+            widgets::note(ui, text, theme::regular(12.5), color);
+            ui.add_space(12.0);
+        }
         divider(ui);
     }
-    change
+    (change, try_out)
+}
+
+/// Let go of what a test of a source found once that source is gone from the list.
+fn forget_gone(test: &mut super::SourceTest, list: &[crate::sources::UserSource]) {
+    test.take_if(|(url, found)| found.is_some() && !list.iter().any(|s| s.url == *url));
 }
 
 /// Save the user's sources as changed, and say so if they couldn't be. The playing song
 /// goes on as it is; the next one, fetched ahead by the old list, is fetched again.
-fn save_sources(app: &mut App, list: &[crate::sources::UserSource]) -> bool {
+pub(super) fn save_sources(app: &mut App, list: &[crate::sources::UserSource]) -> bool {
     match crate::sources::save(app.backend.data_dir(), list) {
         Ok(()) => {
             app.clear_staged();
@@ -3274,7 +3754,12 @@ fn settings_sources(app: &mut App, ui: &mut Ui) {
         None => {}
     }
     let list = crate::sources::current();
-    let (mut change, mut add) = (None, false);
+    let test = {
+        let mut test = app.source_test.lock().unwrap();
+        forget_gone(&mut test, &list);
+        test.clone()
+    };
+    let (mut change, mut try_out, mut add) = (None, None, false);
     settings_section(ui, tr!("settings-sources"), None, None, |ui| {
         let note = if list.is_empty() { tr!("settings-sources-empty") } else { tr!("settings-sources-note") };
         if filter_show(ui, note) {
@@ -3283,7 +3768,7 @@ fn settings_sources(app: &mut App, ui: &mut Ui) {
             ui.add_space(12.0);
             divider(ui);
         }
-        change = source_rows(ui, &list);
+        (change, try_out) = source_rows(ui, &list, &test);
         if !list.is_empty() {
             setting_row(ui, tr!("settings-sources-downloads"), Some(tr!("settings-sources-downloads-desc")), |ui| {
                 let mut on = crate::sources::downloads();
@@ -3327,7 +3812,19 @@ fn settings_sources(app: &mut App, ui: &mut Ui) {
         change.apply(&mut changed);
         if save_sources(app, &changed) {
             app.source_note = None;
+            // (One that's still running goes on, and is said when it's done.)
+            app.source_test.lock().unwrap().take_if(|(_, found)| found.is_some());
         }
+    }
+    if let Some(s) = try_out.and_then(|i| list.get(i)) {
+        // Off this thread, as the check of one being added is.
+        let (slot, b, url) = (app.source_test.clone(), app.backend.clone(), s.url.clone());
+        *slot.lock().unwrap() = Some((url.clone(), None));
+        app.backend.spawn(async move {
+            let found = crate::sources::test(&url).await;
+            *slot.lock().unwrap() = Some((url, Some(found)));
+            b.wake();
+        });
     }
     if add {
         // Asked off this thread: the page stays as it is until the answer comes.
@@ -3378,6 +3875,7 @@ fn settings_content(app: &mut App, ui: &mut Ui) {
             });
         });
     });
+    settings_hidden(app, ui);
     settings_section(ui, tr!("settings-song-ratings"), None, None, |ui| {
         let ratings = &mut app.rating_settings;
         for (i, (title, description, value)) in [
@@ -3406,69 +3904,6 @@ fn settings_content(app: &mut App, ui: &mut Ui) {
                 slider_track(ui, &mut ratings.unlike_hold_ms, (MIN_UNLIKE_MS, MAX_UNLIKE_MS, 50.0), Some(DEFAULT_UNLIKE_MS), 112.0, tr!("settings-ratings-hold-to-remove"));
             });
         });
-    });
-    settings_recommendations(app, ui);
-}
-
-/// Settings › Content & ratings: tracks marked "Not interested" and hidden artists.
-fn settings_recommendations(app: &mut App, ui: &mut Ui) {
-    settings_section(ui, tr!("settings-hidden-recommendations"), None, None, |ui| {
-        if app.recommendations.is_empty() {
-            let text = tr!("settings-hidden-recommendations-none");
-            if !filter_show(ui, text) {
-                return;
-            }
-            let w = ui.available_width();
-            let base = widgets::ui_base();
-            let g = widgets::galley_based(ui, text, theme::regular(13.0), theme::text_dim(), w, base);
-            let (rect, _) = ui.allocate_exact_size(vec2(w, (g.size().y + 26.0).max(58.0)), Sense::hover());
-            let x = if base.is_some() { rect.right() - g.size().x } else { rect.left() };
-            ui.painter().galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme::text_dim());
-            return;
-        }
-        let mut remove_artist = None;
-        let mut remove_track = None;
-        let mut clear_all = false;
-        let mut first = true;
-        for (i, artist) in app.recommendations.artists.iter().enumerate() {
-            if !first {
-                divider(ui);
-            }
-            first = false;
-            setting_row(ui, &artist.name, Some(tr!("ui-artist")), |ui| {
-                if widgets::pill(ui, tr!("settings-hidden-recommendations-show"), None, false).clicked() {
-                    remove_artist = Some(i);
-                }
-            });
-        }
-        for track in &app.recommendations.tracks {
-            if !first {
-                divider(ui);
-            }
-            first = false;
-            let desc = (!track.artist.is_empty()).then_some(track.artist.as_str());
-            setting_row(ui, &track.title, desc, |ui| {
-                if widgets::pill(ui, tr!("settings-hidden-recommendations-show"), None, false).clicked() {
-                    remove_track = Some(track.id.clone());
-                }
-            });
-        }
-        divider(ui);
-        setting_row(ui, tr!("settings-hidden-recommendations-clear"), None, |ui| {
-            if widgets::pill(ui, tr!("settings-hidden-recommendations-clear"), None, false).clicked() {
-                clear_all = true;
-            }
-        });
-        if clear_all {
-            app.recommendations.clear_all();
-        } else {
-            if let Some(i) = remove_artist {
-                app.recommendations.remove_artist_at(i);
-            }
-            if let Some(id) = remove_track {
-                app.recommendations.remove_not_interested_id(&id);
-            }
-        }
     });
 }
 
@@ -3635,7 +4070,8 @@ fn settings_downloads(app: &mut App, ui: &mut Ui) {
         divider(ui);
         setting_row(ui, tr!("settings-kept-cleanup"), Some(tr!("settings-kept-cleanup-desc")), |ui| {
             let mut on = crate::downloads::cleanup();
-            if toggle(ui, &mut on, tr!("settings-kept-cleanup")).changed() {
+            // Changed while the downloads move, it would wait for that, and the window with it.
+            if ui.add_enabled_ui(!app.move_downloads.moving(), |ui| toggle(ui, &mut on, tr!("settings-kept-cleanup"))).inner.changed() {
                 crate::downloads::set_cleanup(on);
                 // Off: what kept playlists downloaded is the listener's from now on.
                 app.relist_kept();
@@ -3720,6 +4156,37 @@ fn settings_downloads(app: &mut App, ui: &mut Ui) {
                     }
                 });
             });
+            divider(ui);
+            let mut as_ogg = crate::downloads::opus_as_ogg();
+            let prompt_id = egui::Id::unique("opus-to-ogg-prompt");
+            setting_row(ui, tr!("settings-opus-as-ogg"), Some(tr!("settings-opus-as-ogg-desc")), |ui| {
+                if toggle(ui, &mut as_ogg, tr!("settings-opus-as-ogg")).changed() {
+                    crate::downloads::set_opus_as_ogg(as_ogg);
+                    let count = if as_ogg { crate::downloads::count_opus_ext("opus") } else { 0 };
+                    ui.data_mut(|d| d.insert_temp(prompt_id, count));
+                }
+            });
+            let count = if as_ogg { ui.data(|d| d.get_temp::<usize>(prompt_id)).unwrap_or(0) } else { 0 };
+            if count > 0 {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                    ui.label(
+                        egui::RichText::new(tr!("settings-opus-as-ogg-prompt", count = count))
+                            .font(theme::regular(12.5))
+                            .color(theme::text_dim()),
+                    );
+                    if pill(ui, tr!("settings-opus-as-ogg-rename"), None, true).clicked() {
+                        let renamed = crate::downloads::rename_opus_ext("opus", "ogg");
+                        ui.data_mut(|d| d.insert_temp(prompt_id, 0usize));
+                        app.toast(tr!("settings-opus-as-ogg-renamed", count = renamed));
+                    }
+                    if pill(ui, tr!("settings-opus-as-ogg-keep"), None, false).clicked() {
+                        ui.data_mut(|d| d.insert_temp(prompt_id, 0usize));
+                    }
+                });
+                ui.add_space(4.0);
+            }
         }
     });
 }
@@ -3773,47 +4240,46 @@ fn settings_storage(app: &mut App, ui: &mut Ui) {
             });
         });
         super::sing::storage_row(app, ui);
+        divider(ui);
+        let label = tr!("settings-history");
+        setting_row(ui, label, Some(tr!("settings-history-desc")), |ui| {
+            if toggle(ui, &mut app.listening_on, label).changed() {
+                app.listening.set_on(app.listening_on && crate::backend::reports_plays());
+            }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-history-data"), None, |ui| {
+            if pill(ui, tr!("settings-clear-history"), None, false).clicked() {
+                app.dialog = Some(super::Dialog::ConfirmClearHistory);
+            }
+            if pill(ui, tr!("settings-export-history"), None, false).clicked() {
+                // On its own thread, so the window can make way for the picker.
+                let export = app.listening.exporter();
+                std::thread::spawn(move || {
+                    let path = super::picking(|| {
+                        rfd::FileDialog::new().set_title(tr!("settings-export-history")).add_filter("JSON Lines", &["jsonl"]).set_file_name("listening history.jsonl").save_file()
+                    });
+                    if let Some(path) = path {
+                        export(path);
+                    }
+                });
+            }
+        });
     });
 }
 
 /// Settings › Lyrics: the better-lyrics extension's options.
 fn settings_lyrics(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-lyrics"), None, None, |ui| {
-        setting_row(ui, tr!("settings-romanization"), Some(tr!("settings-romanization-desc")), |ui| {
-            toggle(ui, &mut app.show_roman, tr!("settings-romanization"));
-        });
-        if app.show_roman {
-            divider(ui);
-            setting_row(ui, tr!("settings-roman-only"), Some(tr!("settings-roman-only-desc")), |ui| {
-                toggle(ui, &mut app.roman_only, tr!("settings-roman-only"));
-            });
-        }
-        divider(ui);
-        setting_row(ui, tr!("settings-translation"), Some(tr!("settings-translation-desc")), |ui| {
-            toggle(ui, &mut app.show_trans, tr!("settings-translation"));
-        });
-        divider(ui);
-        setting_row(ui, tr!("settings-translate-into"), None, |ui| {
-            let current = crate::i18n::lyrics_name(&app.lyric_prefs.target);
-            if let Some(Some(code)) = language_picker(ui, &current, tr!("settings-translate-into"), Some(&app.lyric_prefs.target), None, |lang| lang.lyrics) {
-                app.lyric_prefs.target = code.to_owned();
-            }
-        });
-        divider(ui);
-        let label = tr!("settings-skip-translation");
-        setting_row(ui, label, Some(tr!("settings-skip-translation-desc")), |ui| {
-            translation_exceptions(ui, label, &mut app.lyric_prefs);
-        });
-        divider(ui);
         // Another theme's lyrics (Spicy's, Apple Music's, …) under this theme's pages.
         setting_row(ui, tr!("settings-lyrics-look"), Some(tr!("settings-lyrics-look-desc")), |ui| {
             let theme_default = tr!("settings-theme-default");
-            let now = app.lyric_prefs.look.as_deref().map_or(theme_default, |id| crate::preset::get(id).name.as_str());
+            let now = app.lyric_prefs.look_here().map_or(theme_default, |p| p.name.as_str());
             let btn = dropdown_button(ui, now, 210.0, tr!("settings-lyrics-look"));
             widgets::menu_popup(&btn).show(|ui| {
                 widgets::menu_body(ui, 260.0);
                 dropdown_list(ui, 320.0, |ui| {
-                    let looks = std::iter::once(None).chain(crate::preset::all().iter().map(Some));
+                    let looks = std::iter::once(None).chain(crate::preset::all().iter().chain(crate::preset::installed()).map(Some));
                     for p in looks {
                         let id = p.map(|p| p.id.clone());
                         let checked = id == app.lyric_prefs.look;
@@ -3866,16 +4332,56 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
             }
         });
         divider(ui);
-        setting_row(ui, tr!("settings-translation-size"), Some(tr!("settings-translation-size-desc")), |ui| {
-            percent_stepper(ui, &mut app.lyric_prefs.deco_scale, super::lyric_prefs::DECO_SCALE, tr!("settings-larger"), tr!("settings-smaller"));
-        });
-        divider(ui);
         setting_row(ui, tr!("settings-quick-line-changes"), Some(tr!("settings-quick-line-changes-desc")), |ui| {
             toggle(ui, &mut app.quick_lyric_scroll, tr!("settings-quick-line-changes"));
         });
         divider(ui);
         setting_row(ui, tr!("settings-lyrics-full-frame-rate"), Some(tr!("settings-lyrics-full-frame-rate-desc")), |ui| {
             toggle(ui, &mut app.lyrics_full_rate, tr!("settings-lyrics-full-frame-rate"));
+        });
+    });
+    settings_section(ui, tr!("settings-section-translation"), None, None, |ui| {
+        setting_row(ui, tr!("settings-romanization"), Some(tr!("settings-romanization-desc")), |ui| {
+            toggle(ui, &mut app.show_roman, tr!("settings-romanization"));
+        });
+        if app.show_roman {
+            divider(ui);
+            setting_row(ui, tr!("settings-roman-only"), Some(tr!("settings-roman-only-desc")), |ui| {
+                toggle(ui, &mut app.roman_only, tr!("settings-roman-only"));
+            });
+            divider(ui);
+            let label = tr!("settings-skip-romanization");
+            setting_row(ui, label, Some(tr!("settings-skip-romanization-desc")), |ui| {
+                language_exceptions(ui, label, &mut app.lyric_prefs.skip_romanization);
+            });
+        }
+        divider(ui);
+        setting_row(ui, tr!("settings-translation"), Some(tr!("settings-translation-desc")), |ui| {
+            toggle(ui, &mut app.show_trans, tr!("settings-translation"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-translate-into"), None, |ui| {
+            let current = crate::i18n::lyrics_name(&app.lyric_prefs.target);
+            if let Some(Some(code)) = language_picker(ui, &current, tr!("settings-translate-into"), Some(&app.lyric_prefs.target), None, false, |lang| lang.lyrics) {
+                app.lyric_prefs.target = code.to_owned();
+            }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-translate-fallback"), Some(tr!("settings-translate-fallback-desc")), |ui| {
+            let none = tr!("settings-translate-fallback-none");
+            let current = app.lyric_prefs.fallback_target.as_deref().map_or(none.into(), crate::i18n::lyrics_name);
+            if let Some(pick) = language_picker(ui, &current, tr!("settings-translate-fallback"), app.lyric_prefs.fallback_target.as_deref(), Some(none), false, |lang| lang.lyrics) {
+                app.lyric_prefs.fallback_target = pick.map(str::to_owned);
+            }
+        });
+        divider(ui);
+        let label = tr!("settings-skip-translation");
+        setting_row(ui, label, Some(tr!("settings-skip-translation-desc")), |ui| {
+            language_exceptions(ui, label, &mut app.lyric_prefs.skip_translation);
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-translation-size"), Some(tr!("settings-translation-size-desc")), |ui| {
+            percent_stepper(ui, &mut app.lyric_prefs.deco_scale, super::lyric_prefs::DECO_SCALE, tr!("settings-larger"), tr!("settings-smaller"));
         });
     });
     settings_section(ui, tr!("settings-lyrics-timing"), None, None, |ui| {
@@ -3916,6 +4422,10 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
         }
         ui.add_space(12.0);
         widgets::note(ui, tr!("settings-lyrics-sources-note"), theme::regular(12.5), theme::text_dim());
+        if crate::lyrics::proxy_unavailable() {
+            ui.add_space(4.0);
+            widgets::note(ui, tr!("settings-lyrics-sources-no-key"), theme::regular(12.5), theme::text_dim());
+        }
         ui.add_space(8.0);
         let n = app.lyric_prefs.order.len();
         let mut swap: Option<(usize, usize)> = None;
@@ -3938,12 +4448,7 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
                 netease_enabled |= p.is_netease() && enabled;
             }
             row.add_space(10.0);
-            let kind = match p.sync() {
-                crate::lyrics::SyncKind::Syllable => "syllable",
-                crate::lyrics::SyncKind::Word => "word",
-                crate::lyrics::SyncKind::Line => "line",
-                crate::lyrics::SyncKind::Unsynced => "plain",
-            };
+            let kind = super::nowplaying::sync_label(p.sync());
             row.label(egui::RichText::new(p.name()).font(theme::semibold(13.5)).color(if on { theme::text() } else { theme::text_dim() }));
             row.label(egui::RichText::new(kind).font(theme::regular(12.0)).color(theme::text_dim()));
             row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4087,8 +4592,6 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
         });
     });
 
-    // The installed ones first: they're the ones that were asked for.
-    installed_themes(app, ui);
     let current = crate::preset::get(&app.theme_id).name.clone();
     // Not a card of rows, so it's narrowed here: to the themes that match.
     let shown: Vec<&crate::preset::Preset> = FILTER.with_borrow_mut(|f| {
@@ -4099,11 +4602,12 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
         FILTER.with_borrow_mut(|f| f.total += shown.len());
         section_label(ui, tr!("settings-themes"), settings_value(Some(&current)).as_deref());
         if !filtering() {
-            widgets::note(ui, tr!("settings-themes-note"), theme::regular(13.0), theme::text_dim());
+            widgets::note(ui, tr!("settings-themes-included-note"), theme::regular(13.0), theme::text_dim());
             ui.add_space(12.0);
         }
         themes(app, ui, &shown);
     }
+    installed_themes(app, ui);
     community_themes(app, ui);
     if was_theme != app.theme_id {
         // The blur is baked into the art when it arrives: the same song needs it again.
@@ -4112,25 +4616,76 @@ fn settings_themes(app: &mut App, ui: &mut Ui) {
     }
 }
 
-/// Settings › Appearance: the background, the window and the type.
+/// Settings › Appearance: the type, what's shown where, the background and how things move.
 fn settings_appearance(app: &mut App, ui: &mut Ui) {
-    settings_section(ui, tr!("settings-appearance"), None, None, |ui| {
-        setting_row(ui, tr!("settings-always-show-seek-knob"), Some(tr!("settings-always-show-seek-knob-desc")), |ui| {
-            toggle(ui, &mut app.seek_knob_always, tr!("settings-always-show-seek-knob"));
+    settings_section(ui, tr!("settings-section-text"), None, None, |ui| {
+        setting_row(ui, tr!("settings-font"), Some(tr!("settings-font-desc")), |ui| {
+            if let Some(name) = font_picker(ui, &theme::font_choice(), tr!("settings-font"), tr!("settings-themes-font"), true) {
+                theme::set_font_choice(&name);
+                // Applied again next frame. Not None: that's the first frame, which adds a texture loader.
+                app.chrome_applied = Some(String::new());
+            }
         });
         divider(ui);
+        settings_zoom(ui);
+    });
+    settings_section(ui, tr!("settings-section-layout"), None, None, |ui| {
         setting_row(ui, tr!("settings-centered-search-bar"), Some(tr!("settings-centered-search-bar-desc")), |ui| {
             toggle(ui, &mut app.centered_search_bar, tr!("settings-centered-search-bar"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-collapse-sidebar"), Some(tr!("settings-collapse-sidebar-desc")), |ui| {
+            // What shows: a theme that starts as a rail turns the setting around.
+            let mut collapsed = super::shell::is_rail(app);
+            if toggle(ui, &mut collapsed, tr!("settings-collapse-sidebar")).changed() {
+                app.sidebar_collapsed = !app.sidebar_collapsed;
+            }
         });
         divider(ui);
         setting_row(ui, tr!("settings-artist-column"), Some(tr!("settings-artist-column-desc")), |ui| {
             toggle(ui, &mut app.artist_column, tr!("settings-artist-column"));
         });
-        if crate::backdrop::supported() {
-            divider(ui);
-            settings_backdrop(app, ui);
-        }
         divider(ui);
+        setting_row(ui, tr!("settings-playlist-track-numbers"), Some(tr!("settings-playlist-track-numbers-desc")), |ui| {
+            toggle(ui, &mut app.playlist_track_numbers, tr!("settings-playlist-track-numbers"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-hide-covers"), Some(tr!("settings-hide-covers-desc")), |ui| {
+            let before = app.hide_covers;
+            toggle(ui, &mut app.hide_covers, tr!("settings-hide-covers"));
+            if app.hide_covers != before {
+                app.covers_switched();
+            }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-quality-badge"), Some(tr!("settings-quality-badge-desc")), |ui| {
+            toggle(ui, &mut app.quality_badge, tr!("settings-quality-badge"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-np-playlist"), Some(tr!("settings-np-playlist-desc")), |ui| {
+            toggle(ui, &mut app.np_playlist, tr!("settings-np-playlist"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-always-show-seek-knob"), Some(tr!("settings-always-show-seek-knob-desc")), |ui| {
+            toggle(ui, &mut app.seek_knob_always, tr!("settings-always-show-seek-knob"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-waveform-seek-bar"), Some(tr!("settings-waveform-seek-bar-desc")), |ui| {
+            toggle(ui, &mut app.waveform_seek_bar, tr!("settings-waveform-seek-bar"));
+        });
+        // Where the app draws the title bar itself: Windows, and Linux where it's asked to.
+        if super::titlebar::custom() {
+            divider(ui);
+            setting_row(ui, tr!("settings-classic-title-bar"), Some(tr!("settings-classic-title-bar-desc")), |ui| {
+                toggle(ui, &mut app.classic_titlebar, tr!("settings-classic-title-bar"));
+            });
+        }
+    });
+    settings_section(ui, tr!("settings-background"), None, None, |ui| {
+        if crate::backdrop::supported() {
+            settings_backdrop(app, ui);
+            divider(ui);
+        }
         setting_row(ui, tr!("settings-animated-background"), Some(tr!("settings-animated-background-desc")), |ui| {
             toggle(ui, &mut app.anim_bg, tr!("settings-animated-background"));
         });
@@ -4160,13 +4715,18 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
         setting_row(ui, tr!("settings-frosted-glass"), Some(tr!("settings-frosted-glass-desc")), |ui| {
             toggle(ui, &mut app.glass_on, tr!("settings-frosted-glass"));
         });
-        // Where the app draws the title bar itself: Windows, and Linux where it's asked to.
-        if super::titlebar::custom() {
-            divider(ui);
-            setting_row(ui, tr!("settings-classic-title-bar"), Some(tr!("settings-classic-title-bar-desc")), |ui| {
-                toggle(ui, &mut app.classic_titlebar, tr!("settings-classic-title-bar"));
-            });
-        }
+        divider(ui);
+        setting_row(ui, tr!("settings-up-next-beside-lyrics"), Some(tr!("settings-up-next-beside-lyrics-desc")), |ui| {
+            toggle(ui, &mut app.np_queue_beside, tr!("settings-up-next-beside-lyrics"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-lyrics-hide-bar"), Some(tr!("settings-lyrics-hide-bar-desc")), |ui| {
+            toggle(ui, &mut app.lyrics_hide_bar, tr!("settings-lyrics-hide-bar"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-lyrics-hide-title"), Some(tr!("settings-lyrics-hide-title-desc")), |ui| {
+            toggle(ui, &mut app.lyrics_hide_title, tr!("settings-lyrics-hide-title"));
+        });
         divider(ui);
         setting_row(ui, tr!("settings-pulse-with-the-music"), Some(tr!("settings-pulse-with-the-music-desc")), |ui| {
             toggle(ui, &mut app.reactive_bg, tr!("settings-pulse-with-the-music"));
@@ -4181,23 +4741,26 @@ fn settings_appearance(app: &mut App, ui: &mut Ui) {
         setting_row(ui, tr!("settings-dim-bright-covers"), Some(tr!("settings-dim-bright-covers-desc")), |ui| {
             toggle(ui, &mut app.dim_bright, tr!("settings-dim-bright-covers"));
         });
-        divider(ui);
-        setting_row(ui, tr!("settings-font"), Some(tr!("settings-font-desc")), |ui| {
-            if let Some(name) = font_picker(ui, &theme::font_choice(), tr!("settings-font"), tr!("settings-themes-font"), true) {
-                theme::set_font_choice(&name);
-                // Applied again next frame. Not None: that's the first frame, which adds a texture loader.
-                app.chrome_applied = Some(String::new());
-            }
-        });
-        divider(ui);
-        settings_zoom(ui);
-        divider(ui);
+    });
+    settings_section(ui, tr!("settings-section-motion"), None, None, |ui| {
         setting_row(ui, tr!("settings-animation-speed"), Some(tr!("settings-animation-speed-desc")), |ui| {
             anim_speed_stepper(ui, &mut app.anim_speed);
         });
         divider(ui);
+        setting_row(ui, tr!("settings-high-refresh"), Some(tr!("settings-high-refresh-desc")), |ui| {
+            toggle(ui, &mut app.high_refresh, tr!("settings-high-refresh"));
+        });
+        divider(ui);
         setting_row(ui, tr!("settings-smooth-scrolling"), Some(tr!("settings-smooth-scrolling-desc")), |ui| {
             toggle(ui, &mut app.smooth_scroll, tr!("settings-smooth-scrolling"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-always-show-scrollbars"), Some(tr!("settings-always-show-scrollbars-desc")), |ui| {
+            toggle(ui, &mut app.always_show_scrollbars, tr!("settings-always-show-scrollbars"));
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-compact-collection-actions"), Some(tr!("settings-compact-collection-actions-desc")), |ui| {
+            toggle(ui, &mut app.compact_collection_actions, tr!("settings-compact-collection-actions"));
         });
         if cfg!(target_os = "macos") {
             divider(ui);
@@ -4238,7 +4801,7 @@ fn settings_language(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-language"), None, None, |ui| {
         setting_row(ui, tr!("settings-language"), Some(tr!("settings-language-desc")), |ui| {
             let current = app.language.as_deref().map_or_else(|| system.clone(), i18n::name);
-            if let Some(pick) = language_picker(ui, &current, tr!("settings-language"), app.language.as_deref(), Some(&system), |lang| lang.locale) {
+            if let Some(pick) = language_picker(ui, &current, tr!("settings-language"), app.language.as_deref(), Some(&system), true, |lang| lang.locale) {
                 app.language = pick.map(str::to_owned);
             }
         });
@@ -4252,8 +4815,23 @@ struct LyricsLanguage {
 }
 
 impl LyricsLanguage {
-    fn new(code: &'static str, name: String) -> Self {
-        Self { code, folded: super::find::fold(&name), name }
+    fn new(code: &'static str, key: &str, localized: &str) -> Self {
+        // One choice covers all regions. Keep its label localized, but let people
+        // search in English or in the language's own script too.
+        fn without_region(name: &str) -> &str {
+            name.split(['(', '（']).next().unwrap_or(name).trim()
+        }
+        let name = without_region(localized).to_owned();
+        let mut folded = super::find::fold(&name);
+        if let Some(&(_, english, native)) = crate::locale::language(key) {
+            for alias in [english, native].map(without_region) {
+                if !alias.is_empty() && alias != name {
+                    folded.push('\n');
+                    folded.push_str(&super::find::fold(alias));
+                }
+            }
+        }
+        Self { code, name, folded }
     }
 
     fn matches(&self, filter: &str) -> bool {
@@ -4261,37 +4839,41 @@ impl LyricsLanguage {
     }
 }
 
+/// Keep the filter inside the popup so it never changes the settings search.
+fn dropdown_filter(ui: &mut Ui, button: &egui::Response) -> (String, egui::Response) {
+    let id = button.id.with("dropdown-filter");
+    let mut query = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
+    if button.clicked() {
+        query.clear();
+    }
+    let hint = crate::tr!("settings-search");
+    let search = ui.add(egui::TextEdit::singleline(&mut query)
+        .hint_text(hint)
+        .margin(egui::Margin::symmetric(10, 7))
+        .desired_width(ui.available_width())).accessible_name(hint);
+    if button.clicked() {
+        search.request_focus();
+    }
+    let filter = super::find::fold(query.trim());
+    ui.data_mut(|d| d.insert_temp(id, query));
+    (filter, search)
+}
+
 /// Keep the menu open for several picks. The interface language changes only on restart.
-fn translation_exceptions(ui: &mut Ui, label: &str, prefs: &mut super::lyric_prefs::Prefs) {
+fn language_exceptions(ui: &mut Ui, label: &str, selected: &mut std::collections::BTreeSet<&'static str>) {
     static LANGUAGES: std::sync::OnceLock<Vec<LyricsLanguage>> = std::sync::OnceLock::new();
     let languages = LANGUAGES.get_or_init(|| {
         let mut names: Vec<_> = super::lyric_prefs::source_languages().map(|(code, key)| {
-            // The song info picker distinguishes regions, but these choices cover all of them.
-            let name = crate::i18n::content_language_name(key);
-            LyricsLanguage::new(code, name.split(['(', '（']).next().unwrap_or(&name).trim().to_owned())
+            LyricsLanguage::new(code, key, &crate::i18n::content_language_name(key))
         }).collect();
         names.sort_by_cached_key(|lang| lang.name.to_lowercase());
         names
     });
-    let selected = &mut prefs.skip_translation;
     let names = languages.iter().filter(|lang| selected.contains(lang.code)).map(|lang| lang.name.as_str()).collect::<Vec<_>>().join(", ");
     let button = dropdown_button(ui, if names.is_empty() { crate::tr!("ui-none") } else { &names }, 210.0, label);
     widgets::menu_popup(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         widgets::menu_body(ui, 260.0);
-        let id = button.id.with("language-filter");
-        let mut query = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
-        if button.clicked() {
-            query.clear();
-        }
-        let hint = crate::tr!("settings-search");
-        let search = ui.add(egui::TextEdit::singleline(&mut query)
-            .hint_text(hint)
-            .margin(egui::Margin::symmetric(10, 7))
-            .desired_width(ui.available_width())).accessible_name(hint);
-        if button.clicked() {
-            search.request_focus();
-        }
-        let filter = super::find::fold(query.trim());
+        let (filter, search) = dropdown_filter(ui, &button);
         dropdown_list(ui, 280.0, |ui| {
             // Otherwise a short result list can flip the popup below the button as you type.
             ui.set_min_height(280.0);
@@ -4305,7 +4887,7 @@ fn translation_exceptions(ui: &mut Ui, label: &str, prefs: &mut super::lyric_pre
                     if !selected.remove(lang.code) {
                         selected.insert(lang.code);
                     }
-                    query.clear();
+                    ui.data_mut(|d| d.remove::<String>(button.id.with("dropdown-filter")));
                     search.request_focus();
                 }
             }
@@ -4313,17 +4895,18 @@ fn translation_exceptions(ui: &mut Ui, label: &str, prefs: &mut super::lyric_pre
                 ui.label(crate::tr!("nav-no-results"));
             }
         });
-        ui.data_mut(|d| d.insert_temp(id, query));
     });
 }
 
-/// Both settings use identical language rows. Interface language also offers the system default.
+/// The interface and lyrics settings' language rows. With `progress`, each also says how
+/// much of the app is translated; lyrics are translated by a service, whatever the app has.
 fn language_picker(
     ui: &mut Ui,
     current: &str,
     label: &str,
     selected: Option<&str>,
     system: Option<&str>,
+    progress: bool,
     code: impl Fn(&crate::i18n::Language) -> &'static str,
 ) -> Option<Option<&'static str>> {
     let button = dropdown_button(ui, current, 210.0, label);
@@ -4340,7 +4923,8 @@ fn language_picker(
             for language in crate::i18n::LANGUAGES {
                 let code = code(language);
                 let checked = selected == Some(code);
-                let row = option_row(ui, &crate::i18n::name(language.locale), checked);
+                let percent = (progress && language.locale != "en-US").then(|| tr!("recap-percent", n = crate::i18n::translated(language.locale)));
+                let row = option_row_marked(ui, &crate::i18n::name(language.locale), None, percent.as_deref(), checked);
                 if checked && button.clicked() {
                     row.scroll_to_me(Some(egui::Align::Center));
                 }
@@ -4354,6 +4938,35 @@ fn language_picker(
     pick
 }
 
+fn song_info_matches(code: &str, label: &str, english: &str, filter: &str) -> bool {
+    filter.is_empty() || code.to_ascii_lowercase().starts_with(filter)
+        || super::find::fold(label).contains(filter) || super::find::fold(english).contains(filter)
+}
+
+fn song_info_menu(button: &egui::Response, selected: &mut &'static str, options: impl Iterator<Item = (&'static str, String, &'static str)>) {
+    widgets::menu_popup(button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        widgets::menu_body(ui, 260.0);
+        let (filter, _) = dropdown_filter(ui, button);
+        dropdown_list(ui, 280.0, |ui| {
+            ui.set_min_height(280.0);
+            let mut found = false;
+            for (code, label, english) in options {
+                if !song_info_matches(code, &label, english, &filter) {
+                    continue;
+                }
+                found = true;
+                if option_row(ui, &label, code == *selected).clicked() {
+                    *selected = code;
+                    ui.close();
+                }
+            }
+            if !found {
+                ui.label(crate::tr!("nav-no-results"));
+            }
+        });
+    });
+}
+
 /// Settings › General › Song info: the language and country YouTube Music answers in,
 /// for titles, names and shelves. Applies at once.
 fn settings_song_info(app: &mut App, ui: &mut Ui) {
@@ -4363,33 +4976,13 @@ fn settings_song_info(app: &mut App, ui: &mut Ui) {
         setting_row(ui, tr!("settings-song-info-language"), Some(tr!("settings-song-info-language-desc")), |ui| {
             let current = locale::language(pick.hl).map_or_else(|| pick.hl.to_owned(), locale::language_label);
             let btn = dropdown_button(ui, &current, 210.0, tr!("settings-song-info-language"));
-            widgets::menu_popup(&btn).show(|ui| {
-                widgets::menu_body(ui, 260.0);
-                dropdown_list(ui, 320.0, |ui| {
-                    for l in LANGUAGES {
-                        if option_row(ui, &locale::language_label(l), l.0 == pick.hl).clicked() {
-                            pick.hl = l.0;
-                            ui.close();
-                        }
-                    }
-                });
-            });
+            song_info_menu(&btn, &mut pick.hl, LANGUAGES.iter().map(|l| (l.0, locale::language_label(l), l.1)));
         });
         divider(ui);
         setting_row(ui, tr!("settings-song-info-country"), Some(tr!("settings-song-info-country-desc")), |ui| {
             let current = crate::i18n::country_name(pick.gl);
             let btn = dropdown_button(ui, &current, 210.0, tr!("settings-song-info-country"));
-            widgets::menu_popup(&btn).show(|ui| {
-                widgets::menu_body(ui, 260.0);
-                dropdown_list(ui, 320.0, |ui| {
-                    for c in COUNTRIES {
-                        if option_row(ui, &crate::i18n::country_name(c.0), c.0 == pick.gl).clicked() {
-                            pick.gl = c.0;
-                            ui.close();
-                        }
-                    }
-                });
-            });
+            song_info_menu(&btn, &mut pick.gl, COUNTRIES.iter().map(|&(code, name)| (code, crate::i18n::country_name(code), name)));
         });
     });
     if pick != app.locale {
@@ -4411,10 +5004,40 @@ fn settings_sharing(app: &mut App, ui: &mut Ui) {
 /// Settings › General › Home: the sections hidden from Home (each one's ⋮ › Hide this
 /// section), each with a button that brings it back.
 fn settings_home(app: &mut App, ui: &mut Ui) {
-    settings_section(ui, tr!("settings-hidden-home"), None, None, |ui| {
-        if app.hidden_home.is_empty() {
+    let labels: Vec<&str> = app.hidden_home.iter().map(|t| home_label(t)).collect();
+    if let Some(i) = hidden_list(ui, tr!("settings-hidden-home"), tr!("settings-hidden-home-none"), &labels) {
+        // Both names of Listen again go, or the one left would keep it hidden.
+        let title = app.hidden_home.remove(i);
+        app.hidden_home.retain(|t| !same_home_section(t, &title));
+    }
+}
+
+/// Settings › Content & ratings: the artists and songs hidden from their menus.
+fn settings_hidden(app: &mut App, ui: &mut Ui) {
+    let hiding = app.hiding.clone();
+    let mut artists = hiding.artist_list();
+    artists.sort_by_key(|(_, name)| *name);
+    let names: Vec<&str> = artists.iter().map(|(_, name)| *name).collect();
+    if let Some(i) = hidden_list(ui, tr!("settings-hidden-artists"), tr!("settings-hidden-artists-none"), &names) {
+        app.change_hidden(|h| h.set_artist(std::slice::from_ref(artists[i].0), "", false));
+    }
+    // One hidden before titles were kept goes by its id.
+    let mut songs: Vec<(&str, &String)> = hiding.songs.iter().map(|id| (hiding.titles.get(id).unwrap_or(id).as_str(), id)).collect();
+    songs.sort_unstable();
+    let titles: Vec<&str> = songs.iter().map(|(title, _)| *title).collect();
+    if let Some(i) = hidden_list(ui, tr!("settings-hidden-songs"), tr!("settings-hidden-songs-none"), &titles) {
+        app.change_hidden(|h| h.unhide_song(songs[i].1));
+    }
+}
+
+/// A settings card of what's hidden, each with a button that brings it back: the one
+/// clicked. `none`: what it says with nothing hidden.
+fn hidden_list(ui: &mut Ui, title: &str, none: &str, labels: &[&str]) -> Option<usize> {
+    let mut show = None;
+    settings_section(ui, title, None, None, |ui| {
+        if labels.is_empty() {
             // As tall as a setting row, the line centered in it like a row's text.
-            let text = tr!("settings-hidden-home-none");
+            let text = none;
             if !filter_show(ui, text) {
                 return;
             }
@@ -4426,21 +5049,18 @@ fn settings_home(app: &mut App, ui: &mut Ui) {
             ui.painter().galley(pos2(x, rect.center().y - g.size().y / 2.0), g, theme::text_dim());
             return;
         }
-        let mut show = None;
-        for (i, t) in app.hidden_home.iter().enumerate() {
+        for (i, label) in labels.iter().enumerate() {
             if i > 0 {
                 divider(ui);
             }
-            setting_row(ui, home_label(t), None, |ui| {
+            setting_row(ui, label, None, |ui| {
                 if widgets::pill(ui, tr!("settings-hidden-home-show"), None, false).clicked() {
                     show = Some(i);
                 }
             });
         }
-        if let Some(i) = show {
-            app.hidden_home.remove(i);
-        }
     });
+    show
 }
 
 /// Settings › Window.
@@ -4452,8 +5072,8 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
             widgets::menu_popup(&btn).show(|ui| {
                 widgets::menu_body(ui, 200.0);
                 for (_, page) in super::START_PAGES {
-                    // Podcasts is a Library tab only with Settings › Playback › Show podcasts on.
-                    if page == Page::Library(LibTab::Podcasts) && !app.show_podcasts && app.start_page != page {
+                    // Podcasts and Cached are Library tabs only with their settings on.
+                    if matches!(page, Page::Library(t) if !t.offered(app.show_podcasts, app.audio_cache)) && app.start_page != page {
                         continue;
                     }
                     if option_row(ui, &super::start_page_label(&page), page == app.start_page).clicked() {
@@ -4463,8 +5083,15 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 }
             });
         });
+        // winit can't keep a Wayland window above others.
+        if !crate::wayland_window() {
+            divider(ui);
+            setting_row(ui, tr!("settings-window-on-top"), Some(tr!("settings-window-on-top-desc")), |ui| {
+                toggle(ui, &mut app.window_on_top, tr!("settings-window-on-top"));
+            });
+        }
         divider(ui);
-        // Linux tray icons only open their menu on click.
+        // On some Linux desktops a click on the icon opens its menu.
         let how = if cfg!(target_os = "linux") {
             tr!("settings-close-to-tray-desc-linux")
         } else {
@@ -4473,12 +5100,13 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
         setting_row(ui, tr!("settings-close-to-tray"), Some(how), |ui| {
             toggle(ui, &mut app.close_to_tray, tr!("settings-close-to-tray"));
         });
-        if let Some(e) = &app.tray_error {
+        // On, with nowhere to put the icon (Linux): the same reason, while that lasts.
+        let no_tray = app.tray.is_some() && !app.tray_visible();
+        if let Some(e) = app.tray_error.as_deref().or(no_tray.then(|| tr!("settings-tray-no-host"))) {
             ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));
             ui.add_space(8.0);
         }
-        // Linux tray icons can't tell a click from a menu request.
-        if app.close_to_tray && !cfg!(target_os = "linux") {
+        if app.close_to_tray {
             divider(ui);
             setting_row(ui, tr!("settings-tray-click-plays"), Some(tr!("settings-tray-click-plays-desc")), |ui| {
                 toggle(ui, &mut app.tray_click_plays, tr!("settings-tray-click-plays"));
@@ -4532,14 +5160,6 @@ fn settings_window(app: &mut App, ui: &mut Ui) {
                 m.set_enabled(app.media_controls);
             }
         });
-        divider(ui);
-        setting_row(ui, tr!("settings-collapse-sidebar"), Some(tr!("settings-collapse-sidebar-desc")), |ui| {
-            // What shows: a theme that starts as a rail turns the setting around.
-            let mut collapsed = super::shell::is_rail(app);
-            if toggle(ui, &mut collapsed, tr!("settings-collapse-sidebar")).changed() {
-                app.sidebar_collapsed = !app.sidebar_collapsed;
-            }
-        });
     });
 }
 
@@ -4548,16 +5168,16 @@ fn settings_advanced(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-advanced"), None, None, |ui| {
         if cfg!(target_os = "linux") {
             use super::titlebar::Choice;
-            let dir = app.backend.data_dir().to_owned();
-            let saved = Choice::load(&dir);
+            let saved = app.titlebar_saved;
             setting_row(ui, tr!("settings-title-bar"), Some(tr!("settings-title-bar-desc")), |ui| {
                 let btn = dropdown_button(ui, saved.label(), 120.0, tr!("settings-title-bar"));
                 widgets::menu_popup(&btn).show(|ui| {
                     widgets::menu_body(ui, 120.0);
                     for c in Choice::ALL {
                         if option_row(ui, c.label(), c == saved).clicked() {
-                            if let Err(e) = c.save(&dir) {
-                                log::warn!("title bar: couldn't save the setting: {e}");
+                            match c.save(app.backend.data_dir()) {
+                                Ok(()) => app.titlebar_saved = c,
+                                Err(e) => log::warn!("title bar: couldn't save the setting: {e}"),
                             }
                             ui.close();
                         }
@@ -4605,7 +5225,6 @@ fn settings_advanced(app: &mut App, ui: &mut Ui) {
 /// Settings › Mini player.
 fn settings_mini(app: &mut App, ui: &mut Ui) {
     use super::mini;
-    let dir = app.backend.data_dir().to_owned();
     let opengl = crate::renderer::active() == crate::renderer::Renderer::OpenGl;
     let desc = if opengl {
         tr!("settings-pill-mini-player-desc")
@@ -4619,47 +5238,21 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
         divider(ui);
         ui.add_enabled_ui(opengl, |ui| {
             setting_row(ui, tr!("settings-pill-mini-player"), Some(desc), |ui| {
-                let mut on = opengl && mini::pill_saved(&dir);
-                if toggle(ui, &mut on, tr!("settings-pill-mini-player")).changed()
-                    && let Err(e) = mini::save_pill(&dir, on)
-                {
-                    log::warn!("mini player: couldn't save the style: {e}");
+                let mut on = opengl && app.pill_saved;
+                if toggle(ui, &mut on, tr!("settings-pill-mini-player")).changed() {
+                    match mini::save_pill(app.backend.data_dir(), on) {
+                        Ok(()) => app.pill_saved = on,
+                        Err(e) => log::warn!("mini player: couldn't save the style: {e}"),
+                    }
                 }
             });
-            divider(ui);
-            setting_row(ui, tr!("settings-mini-autohide"), Some(tr!("settings-mini-autohide-desc")), |ui| {
-                toggle(ui, &mut app.mini.lyrics_autohide, tr!("settings-mini-autohide"));
-            });
-            divider(ui);
-            setting_row(ui, tr!("settings-mini-translation"), Some(tr!("settings-mini-translation-desc")), |ui| {
-                toggle(ui, &mut app.mini.translation, tr!("settings-mini-translation"));
-            });
-            divider(ui);
-            setting_row(ui, tr!("settings-mini-pill-extended"), Some(tr!("settings-mini-pill-extended-desc")), |ui| {
-                toggle(ui, &mut app.mini.pill_extended, tr!("settings-mini-pill-extended"));
-            });
-            // The cover fills the card, which only Windows has.
-            if mini::CARD {
+            // A Wayland window can't be placed by the app (an X11 one through XWayland can).
+            if !crate::wayland_window() {
                 divider(ui);
-                setting_row(ui, tr!("settings-mini-cover-bg"), Some(tr!("settings-mini-cover-bg-desc")), |ui| {
-                    toggle(ui, &mut app.mini.cover_bg, tr!("settings-mini-cover-bg"));
+                setting_row(ui, tr!("settings-mini-pill-snap"), Some(tr!("settings-mini-pill-snap-desc")), |ui| {
+                    toggle(ui, &mut app.mini.pill_snap, tr!("settings-mini-pill-snap"));
                 });
-                if app.mini.cover_bg {
-                    divider(ui);
-                    setting_row_wide(ui, tr!("settings-mini-cover-blur"), None, SLIDER_W, |ui| {
-                        step_slider(ui, &mut app.mini.cover_blur, (0.0, 10.0, 1.0), Some(0.0), |v| format!("{}", v.round() as u32), tr!("settings-mini-cover-blur"));
-                    });
-                    divider(ui);
-                    setting_row_wide(ui, tr!("settings-mini-cover-opacity"), None, SLIDER_W, |ui| {
-                        // Fills from the left like a level; a double-click still goes to 100%.
-                        step_slider_home(ui, &mut app.mini.cover_opacity, (0.0, 100.0, 1.0), Some(0.0), Some(100.0), |v| format!("{}%", v.round() as u32), tr!("settings-mini-cover-opacity"));
-                    });
-                }
             }
-            divider(ui);
-            setting_row_wide(ui, tr!("settings-mini-pill-opacity"), Some(tr!("settings-mini-pill-opacity-desc")), SLIDER_W, |ui| {
-                step_slider_home(ui, &mut app.mini.pill_opacity, (10.0, 100.0, 1.0), Some(10.0), Some(100.0), |v| format!("{}%", v.round() as u32), tr!("settings-mini-pill-opacity"));
-            });
         });
         divider(ui);
         setting_row(ui, tr!("settings-keep-on-top"), Some(tr!("settings-keep-on-top-desc")), |ui| {
@@ -4676,9 +5269,31 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
             });
         });
         divider(ui);
-        setting_row(ui, tr!("settings-mini-swipe"), Some(tr!("settings-mini-swipe-desc")), |ui| {
-            toggle(ui, &mut app.mini.swipe_to_corner, tr!("settings-mini-swipe"));
-        });
+        {
+            use super::mini::ScrollAction;
+            let label = |a: ScrollAction| match a {
+                ScrollAction::Volume => tr!("settings-mini-scroll-volume"),
+                ScrollAction::Seek => tr!("settings-mini-scroll-seek"),
+                ScrollAction::Swipe => tr!("settings-mini-swipe"),
+            };
+            let current = app.mini.scroll_action.effective();
+            setting_row(ui, tr!("settings-mini-scroll-action"), Some(tr!("settings-mini-scroll-action-desc")), |ui| {
+                let btn = dropdown_button(ui, label(current), 170.0, tr!("settings-mini-scroll-action"));
+                widgets::menu_popup(&btn).show(|ui| {
+                    widgets::menu_body(ui, 170.0);
+                    let mut opts = vec![ScrollAction::Volume, ScrollAction::Seek];
+                    if !crate::wayland_window() {
+                        opts.push(ScrollAction::Swipe);
+                    }
+                    for action in opts {
+                        if option_row(ui, label(action), action == current).clicked() {
+                            app.mini.scroll_action = action;
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        }
         // winit can't keep a Wayland window above others; an X11 one (XWayland) can.
         if crate::wayland_session() {
             divider(ui);
@@ -4687,12 +5302,54 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
             });
         }
     });
+    ui.add_enabled_ui(opengl, |ui| {
+        settings_section(ui, tr!("settings-lyrics"), None, None, |ui| {
+            setting_row(ui, tr!("settings-mini-autohide"), Some(tr!("settings-mini-autohide-desc")), |ui| {
+                toggle(ui, &mut app.mini.lyrics_autohide, tr!("settings-mini-autohide"));
+            });
+            divider(ui);
+            setting_row(ui, tr!("settings-mini-next-line"), Some(tr!("settings-mini-next-line-desc")), |ui| {
+                toggle(ui, &mut app.mini.next_line, tr!("settings-mini-next-line"));
+            });
+            divider(ui);
+            setting_row(ui, tr!("settings-mini-translation"), Some(tr!("settings-mini-translation-desc")), |ui| {
+                toggle(ui, &mut app.mini.translation, tr!("settings-mini-translation"));
+            });
+            divider(ui);
+            setting_row(ui, tr!("settings-mini-pill-extended"), Some(tr!("settings-mini-pill-extended-desc")), |ui| {
+                toggle(ui, &mut app.mini.pill_extended, tr!("settings-mini-pill-extended"));
+            });
+        });
+        settings_section(ui, tr!("settings-background"), None, None, |ui| {
+            // The cover fills the card, where the window can be shaped.
+            if mini::card_available() {
+                setting_row(ui, tr!("settings-mini-cover-bg"), Some(tr!("settings-mini-cover-bg-desc")), |ui| {
+                    toggle(ui, &mut app.mini.cover_bg, tr!("settings-mini-cover-bg"));
+                });
+                if app.mini.cover_bg {
+                    divider(ui);
+                    setting_row_wide(ui, tr!("settings-mini-cover-blur"), None, SLIDER_W, |ui| {
+                        step_slider(ui, &mut app.mini.cover_blur, (0.0, 10.0, 1.0), Some(0.0), |v| format!("{}", v.round() as u32), tr!("settings-mini-cover-blur"));
+                    });
+                    divider(ui);
+                    setting_row_wide(ui, tr!("settings-mini-cover-opacity"), None, SLIDER_W, |ui| {
+                        // Fills from the left like a level; a double-click still goes to 100%.
+                        step_slider_home(ui, &mut app.mini.cover_opacity, (0.0, 100.0, 1.0), Some(0.0), Some(100.0), |v| format!("{}%", v.round() as u32), tr!("settings-mini-cover-opacity"));
+                    });
+                }
+                divider(ui);
+            }
+            setting_row_wide(ui, tr!("settings-mini-pill-opacity"), Some(tr!("settings-mini-pill-opacity-desc")), SLIDER_W, |ui| {
+                step_slider_home(ui, &mut app.mini.pill_opacity, (10.0, 100.0, 1.0), Some(10.0), Some(100.0), |v| format!("{}%", v.round() as u32), tr!("settings-mini-pill-opacity"));
+            });
+        });
+    });
 }
 
 /// Settings › Appearance › Window material: Windows 11's Mica, Mica Alt or Acrylic.
 fn settings_backdrop(app: &mut App, ui: &mut Ui) {
     use crate::backdrop::{self, Backdrop};
-    let saved = backdrop::load(app.backend.data_dir());
+    let saved = app.backdrop_saved;
     let opengl = crate::renderer::active() == crate::renderer::Renderer::OpenGl;
     let desc = if opengl { tr!("settings-window-material-desc") } else { tr!("settings-window-material-desc-needs-opengl") };
     let mut pick = None;
@@ -4710,14 +5367,15 @@ fn settings_backdrop(app: &mut App, ui: &mut Ui) {
             });
         });
     });
-    if let Some(b) = pick
-        && let Err(e) = backdrop::save(app.backend.data_dir(), b)
-    {
-        log::warn!("backdrop: couldn't save the setting: {e}");
+    if let Some(b) = pick {
+        match backdrop::save(app.backend.data_dir(), b) {
+            Ok(()) => app.backdrop_saved = b,
+            Err(e) => log::warn!("backdrop: couldn't save the setting: {e}"),
+        }
     }
 }
 
-/// Settings › App icon.
+/// Settings › Appearance › App icon.
 fn settings_app_icon(app: &mut App, ui: &mut Ui) {
     // Linux desktops take the icon from the app's menu entry.
     let (what, more) = if cfg!(target_os = "linux") {
@@ -4742,11 +5400,8 @@ fn settings_app_icon(app: &mut App, ui: &mut Ui) {
 /// Settings › Connections, above Discord's sections (`presence::settings`).
 fn settings_connections(app: &mut App, ui: &mut Ui) {
     let mut remote_enabled = app.remote_enabled;
+    let mut remote_playlists_enabled = app.remote_playlists_enabled;
     settings_section(ui, tr!("settings-connections"), None, None, |ui| {
-        setting_row(ui, tr!("settings-stream-deck"), Some(tr!("settings-stream-deck-desc")), |ui| {
-            toggle(ui, &mut remote_enabled, tr!("settings-stream-deck"));
-        });
-        divider(ui);
         let busy = app.lastfm_busy.load(Ordering::Relaxed);
         let available = crate::lastfm::available();
         let desc = match &app.lastfm_user {
@@ -4808,8 +5463,20 @@ fn settings_connections(app: &mut App, ui: &mut Ui) {
         if disconnect {
             app.listenbrainz_sign_out();
         }
+        divider(ui);
+        setting_row(ui, tr!("settings-stream-deck"), Some(tr!("settings-stream-deck-desc")), |ui| {
+            toggle(ui, &mut remote_enabled, tr!("settings-stream-deck"));
+        });
+        if remote_enabled {
+            divider(ui);
+            setting_row(ui, tr!("settings-stream-deck-playlists"), Some(tr!("settings-stream-deck-playlists-desc")), |ui| {
+                toggle(ui, &mut remote_playlists_enabled, tr!("settings-stream-deck-playlists"));
+            });
+        }
     });
     app.remote_enabled = remote_enabled;
+    app.remote_playlists_enabled = remote_playlists_enabled;
+    super::aerilink::settings(app, ui);
 }
 
 /// Settings › Updates.
@@ -4920,9 +5587,11 @@ fn settings_updates(app: &mut App, ui: &mut Ui) {
         }
     });
     if let Some(nightly) = channel {
+        app.update_dismissed = None;
         app.set_update_nightly(nightly);
     }
     if check && let Some(u) = &app.updater {
+        app.update_dismissed = None;
         u.check();
     }
     if restart {
@@ -4985,12 +5654,12 @@ fn settings_about(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-about"), None, None, |ui| {
         // Text can't be selected in the app: the version for a bug report is copied
         // with the button, or a double-click on the row.
-        // The bare version, as the bug report's "ytm-rs version" field wants it.
+        // The bare version, as the bug report's version field wants it.
         let version = crate::update::build_version();
         // The row only senses hover, so it's no extra Tab stop: the pill is the one for
         // the keyboard and screen readers.
         let (mut copy, mut on_pill) = (false, false);
-        let row = setting_row_response(ui, &format!("ytm-rs {version}"), Some(tr!("settings-about-tagline")), 210.0, |ui| {
+        let row = setting_row_response(ui, &format!("Aeri {version}"), Some(tr!("settings-about-tagline")), 210.0, |ui| {
             let p = pill(ui, tr!("settings-copy"), Some(icon::COPY), false);
             (copy, on_pill) = (p.clicked(), p.contains_pointer());
         });
@@ -5045,7 +5714,7 @@ fn settings_sign_off(app: &mut App, ui: &mut Ui) {
     ui.add_space(40.0);
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 96.0), Sense::hover());
     icon_at(ui, crate::appicon::get(app.app_icon), Rect::from_center_size(pos2(rect.center().x, rect.top() + 22.0), vec2(44.0, 44.0)));
-    ui.painter().text(pos2(rect.center().x, rect.top() + 58.0), Align2::CENTER_CENTER, "ytm-rs", theme::bold(17.0), theme::text());
+    ui.painter().text(pos2(rect.center().x, rect.top() + 58.0), Align2::CENTER_CENTER, "Aeri", theme::bold(17.0), theme::text());
     ui.painter().text(pos2(rect.center().x, rect.top() + 82.0), Align2::CENTER_CENTER, text, theme::regular(13.0), theme::text_dim());
 }
 
@@ -5158,6 +5827,61 @@ fn network(app: &mut App, ui: &mut Ui) {
         ui.add_space(8.0);
     }
     divider(ui);
+    let same_dns = |a: &crate::dns::Setting, b: &crate::dns::Setting| std::mem::discriminant(a) == std::mem::discriminant(b);
+    let mut pick_dns = None;
+    let dns_desc = if cfg!(target_os = "macos") { tr!("settings-dns-desc-macos") } else { tr!("settings-dns-desc") };
+    setting_row(ui, tr!("settings-dns"), Some(dns_desc), |ui| {
+        let btn = dropdown_button(ui, app.dns_mode.label(), 220.0, tr!("settings-dns"));
+        widgets::menu_popup(&btn).show(|ui| {
+            widgets::menu_body(ui, 220.0);
+            for s in crate::dns::Setting::choices() {
+                if option_row(ui, s.label(), same_dns(&s, &app.dns_mode)).clicked() {
+                    pick_dns = Some(s);
+                    ui.close();
+                }
+            }
+        });
+    });
+    if let Some(s) = pick_dns {
+        app.dns_error = None;
+        *app.proxy_test.lock().unwrap() = None;
+        app.dns_mode = s.clone();
+        if !matches!(s, crate::dns::Setting::Custom(_)) {
+            match crate::dns::save(app.backend.data_dir(), &s) {
+                Ok(()) => app.dns_saved = s,
+                Err(e) => app.dns_error = Some(format!("{e:#}")),
+            }
+        }
+    }
+    if matches!(app.dns_mode, crate::dns::Setting::Custom(_)) && filter_hit(tr!("settings-dns-address")) {
+        divider(ui);
+        ui.add_space(12.0);
+        super::text_field(ui, tr!("settings-dns-address"), &mut app.dns_url, false, "https://cloudflare-dns.com/dns-query");
+        ui.add_space(10.0);
+        let custom = crate::dns::Setting::Custom(app.dns_url.trim().to_owned());
+        let saved = app.dns_saved == custom;
+        let mut save = false;
+        ui.horizontal(|ui| {
+            save = pill(ui, if saved { tr!("settings-saved") } else { tr!("settings-save") }, None, !saved).clicked() && !saved;
+            ui.add_space(8.0);
+            widgets::note(ui, tr!("settings-dns-custom-note"), theme::regular(12.5), theme::text_dim());
+        });
+        if save {
+            match crate::dns::save(app.backend.data_dir(), &custom) {
+                Ok(()) => {
+                    app.dns_saved = custom;
+                    app.dns_error = None;
+                }
+                Err(e) => app.dns_error = Some(format!("{e:#}")),
+            }
+        }
+        ui.add_space(12.0);
+    }
+    if let Some(e) = &app.dns_error {
+        ui.label(RichText::new(e).font(theme::regular(12.5)).color(theme::RED));
+        ui.add_space(8.0);
+    }
+    divider(ui);
     let result = app.proxy_test.lock().unwrap().clone();
     let desc = match &result {
         Some(Some((_, msg))) => msg.clone(),
@@ -5172,10 +5896,14 @@ fn network(app: &mut App, ui: &mut Ui) {
                 Setting::Custom(_) => Setting::Custom(app.proxy_url.trim().to_owned()),
                 other => other.clone(),
             };
+            let d = match &app.dns_mode {
+                crate::dns::Setting::Custom(_) => crate::dns::Setting::Custom(app.dns_url.trim().to_owned()),
+                other => other.clone(),
+            };
             let (slot, b) = (app.proxy_test.clone(), app.backend.clone());
             *slot.lock().unwrap() = Some(None);
             app.backend.spawn(async move {
-                let out = match proxy::test(&s).await {
+                let out = match proxy::test(&s, &d).await {
                     Ok(t) => (true, tr!("settings-test-working", ms = t.as_millis() as u64)),
                     Err(e) => (false, tr!("settings-test-failed", error = format!("{e:#}"))),
                 };
@@ -5250,7 +5978,7 @@ fn icon_preview(ui: &mut Ui, v: &crate::appicon::Variant) {
 }
 
 /// Paint `v` into `rect`, from the ICO entry that fits its size in physical pixels.
-fn icon_at(ui: &Ui, v: &crate::appicon::Variant, rect: Rect) {
+pub(super) fn icon_at(ui: &Ui, v: &crate::appicon::Variant, rect: Rect) {
     let px = (rect.width() * ui.ctx().pixels_per_point()).ceil() as u32;
     // A texture per entry, not per size asked for: zooming mostly lands on the same entry.
     let w = v.entry_width(px);
@@ -5323,10 +6051,13 @@ fn system_default() -> &'static str {
     if cfg!(windows) { tr!("settings-windows-default") } else { tr!("settings-system-default") }
 }
 
-/// Where the music plays, by name: the sound card's or the speakers', saying so if
-/// they're not there. Speakers are found in the background, so this is read afresh.
+/// Where the music plays, by name: the phone's, the sound card's or the speakers', saying so
+/// if they're not there. Speakers are found in the background, so this is read afresh.
 pub(super) fn destination_label(app: &App) -> String {
     use crate::destination::{self, Destination};
+    if let Some(phone) = app.phone_place() {
+        return phone.name;
+    }
     match &app.destination {
         Destination::Local(None) => system_default().to_owned(),
         Destination::Local(Some(id)) => card_label(id, &app.destination_name, &app.output_devices).unwrap_or_else(|missing| missing),
@@ -5358,9 +6089,10 @@ fn play_on_picker(app: &mut App, ui: &mut Ui) {
     play_on_menu(app, btn.clicked(), popup, 340.0);
 }
 
-/// "Play on", in `popup` (`opened` this frame): this computer's sound cards, then speakers
-/// on the network. For Settings › Playback and the player bar's button.
+/// "Play on", in `popup` (`opened` this frame): this computer's sound cards, the paired
+/// phones, then speakers on the network. For Settings › Playback and the player bar's button.
 pub(super) fn play_on_menu(app: &mut App, opened: bool, popup: egui::Popup, width: f32) {
+    use super::aerilink::PhoneIs;
     use crate::destination::{self, Destination};
     // Listed when opened, so a device that just connected shows up. Only then: the player
     // bar draws this every frame, and listing asks the system each time.
@@ -5371,33 +6103,52 @@ pub(super) fn play_on_menu(app: &mut App, opened: bool, popup: egui::Popup, widt
             Destination::Local(id) => id.as_deref(),
             Destination::Remote { .. } => None,
         };
-        app.output_devices = crate::audio::output_devices(card);
+        app.output_devices = crate::audio::output_devices_filtered(card, app.hide_disconnected_outputs);
         destination::discover();
         // The time first: reading it inside `data_mut` would wait on the lock it holds.
         let now = popup.ctx().input(|i| i.time);
         popup.ctx().data_mut(|d| d.insert_temp(since, now));
     }
     let mut pick: Option<(Destination, String)> = None;
-    // It stays open on a pick, to watch the speaker connect or pick again.
+    // It stays open on a pick, to watch the speaker or phone connect or pick again.
     popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         // Speakers turn up as they answer, and connect a while after they're picked.
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         app.speakers_wanted = Some(std::time::Instant::now());
         widgets::menu_body(ui, width);
         // As tall as what's in it: it scrolls only past what the window has room for.
-        let room = ui.ctx().content_rect().height() - 140.0;
-        dropdown_list(ui, room.max(200.0), |ui| {
+        let room = (ui.ctx().content_rect().height() - 140.0).max(200.0);
+        // A popup has 400 points otherwise.
+        ui.set_max_height(room);
+        dropdown_list(ui, room, |ui| {
+            let phones = app.phone_places();
+            // The music's on a phone, or on its way there: the destination is only what it comes
+            // back to, so nothing else is picked meanwhile.
+            let here = phones.iter().all(|p| matches!(p.is, PhoneIs::NotIt));
             super::nowplaying::menu_caption(ui, tr!("settings-this-computer"));
             let speaker = Some(theme::icon::MONITOR_SPEAKER);
             // A sound card plays at once: nothing to watch, so the menu closes as it did.
-            if option_row_marked(ui, system_default(), speaker, app.destination == Destination::Local(None)).clicked() {
+            if option_row_marked(ui, system_default(), speaker, None, here && app.destination == Destination::Local(None)).clicked() {
                 pick = Some((Destination::Local(None), String::new()));
                 ui.close();
             }
             for d in &app.output_devices {
-                if option_row_marked(ui, &d.name, speaker, app.destination == Destination::Local(Some(d.id.clone()))).clicked() {
+                if option_row_marked(ui, &d.name, speaker, None, here && app.destination == Destination::Local(Some(d.id.clone()))).clicked() {
                     pick = Some((Destination::Local(Some(d.id.clone())), d.name.clone()));
                     ui.close();
+                }
+            }
+            if !phones.is_empty() {
+                widgets::menu_divider(ui);
+                super::nowplaying::menu_caption(ui, tr!("settings-link-your-phone"));
+                for phone in &phones {
+                    // Nothing to do on the one that's picked.
+                    if phone_row(ui, phone).clicked()
+                        && matches!(phone.is, PhoneIs::NotIt)
+                        && let Some(to) = phone.to
+                    {
+                        app.move_to_phone(to, &phone.name);
+                    }
                 }
             }
             widgets::menu_divider(ui);
@@ -5419,7 +6170,7 @@ pub(super) fn play_on_menu(app: &mut App, opened: bool, popup: egui::Popup, widt
             let found = destination::receivers();
             let state = app.audio.remote_state();
             for r in &found {
-                if speaker_row(ui, r, app.destination.has(&r.id), &state).clicked() {
+                if speaker_row(ui, r, here && app.destination.has(&r.id), &state).clicked() {
                     pick = Some((Destination::speaker(r), r.name.clone()));
                 }
             }
@@ -5486,7 +6237,7 @@ fn pinned_device_picker(app: &mut App, ui: &mut Ui, slot: Slot) {
             Some((Destination::Local(id), _)) => id.as_deref(),
             _ => None,
         };
-        app.pin_devices = crate::audio::output_devices(card);
+        app.pin_devices = crate::audio::output_devices_filtered(card, app.hide_disconnected_outputs);
     }
     let mut pick: Option<Option<(Destination, String)>> = None;
     widgets::menu_popup(&btn).show(|ui| {
@@ -5525,6 +6276,15 @@ fn spinner(ui: &Ui, center: egui::Pos2, radius: f32, color: egui::Color32) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(66));
 }
 
+/// On the row picked in "Play on": a check, or a spinner while it's still `coming`.
+fn picked_mark(ui: &Ui, center: egui::Pos2, coming: bool) {
+    if coming {
+        spinner(ui, center, 6.0, theme::text());
+    } else {
+        widgets::icon_at(ui, center, theme::icon::CHECK, 15.0, theme::text());
+    }
+}
+
 /// A speaker on the network in "Play on": its kind's icon, its name and kind, and on the
 /// one picked a check, a spinner while it connects, or why it isn't playing under it.
 fn speaker_row(ui: &mut Ui, r: &crate::destination::Receiver, selected: bool, state: &crate::audio::RemoteState) -> egui::Response {
@@ -5550,12 +6310,7 @@ fn speaker_row(ui: &mut Ui, r: &crate::destination::Receiver, selected: bool, st
     let font = if selected { theme::semibold(14.0) } else { theme::regular(14.0) };
     widgets::text_at_elided(ui, pos2(x, y - 9.0), &r.name, font, theme::text(), label_x - 10.0 - x);
     if selected {
-        let mark = pos2(rect.right() - 16.0, y);
-        if *state == RemoteState::Connecting {
-            spinner(ui, mark, 6.0, theme::text());
-        } else {
-            widgets::icon_at(ui, mark, theme::icon::CHECK, 15.0, theme::text());
-        }
+        picked_mark(ui, pos2(rect.right() - 16.0, y), *state == RemoteState::Connecting);
     }
     if let Some(why) = why {
         widgets::text_at_elided(ui, pos2(x, y + 10.0), why, theme::regular(12.0), theme::text_dim(), rect.right() - 16.0 - x);
@@ -5563,9 +6318,55 @@ fn speaker_row(ui: &mut Ui, r: &crate::destination::Receiver, selected: bool, st
     resp
 }
 
+/// A paired phone in "Play on": as the other rows, and on the one picked a check, or a spinner
+/// while the music is on its way there or its connection is lost. Dimmed when it can't be
+/// picked now, with what to do about it under it if it isn't connected.
+fn phone_row(ui: &mut Ui, phone: &super::aerilink::PhonePlace) -> egui::Response {
+    use super::aerilink::PhoneIs;
+    let selected = !matches!(phone.is, PhoneIs::NotIt);
+    let on = selected || phone.to.is_some();
+    let note = match phone.is {
+        PhoneIs::Reconnecting => Some(tr!("settings-link-reconnecting")),
+        PhoneIs::NotIt if !phone.here => Some(tr!("settings-link-open-there")),
+        _ => None,
+    };
+    let sense = if on { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), if note.is_some() { 52.0 } else { 34.0 }), sense);
+    let mut resp = widgets::named(resp, &phone.name);
+    if on {
+        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+        if h > 0.0 || selected {
+            ui.painter().rect_filled(rect, theme::menu_item_radius(), theme::glass(0.05 * selected as u8 as f32 + 0.08 * h));
+        }
+    }
+    let (icon, text) = if on { (theme::text_dim(), theme::text()) } else { (theme::text_faint(), theme::text_faint()) };
+    let y = rect.top() + 17.0;
+    let x = rect.left() + 38.0;
+    phone_icon(ui, pos2(rect.left() + 20.0, y), 15.0, icon);
+    let font = if selected { theme::semibold(14.0) } else { theme::regular(14.0) };
+    widgets::text_at_elided(ui, pos2(x, y - 9.0), &phone.name, font, text, rect.right() - if selected { 36.0 } else { 16.0 } - x);
+    if selected {
+        picked_mark(ui, pos2(rect.right() - 16.0, y), !matches!(phone.is, PhoneIs::Place));
+    }
+    if let Some(note) = note {
+        widgets::text_at_elided(ui, pos2(x, y + 10.0), note, theme::regular(12.0), theme::text_faint(), rect.right() - 16.0 - x);
+    }
+    resp
+}
+
+/// Lucide's "smartphone", which isn't in the font's subset, as large as one of the font's
+/// icons at `size`.
+pub(super) fn phone_icon(ui: &Ui, center: egui::Pos2, size: f32, color: Color32) {
+    let unit = size / 24.0;
+    let body = Rect::from_center_size(center, vec2(14.0, 20.0) * unit);
+    ui.painter().rect_stroke(body, 2.0 * unit, egui::Stroke::new(2.0 * unit, color), egui::StrokeKind::Middle);
+    ui.painter().circle_filled(center + vec2(0.0, 6.0 * unit), 1.2 * unit, color);
+}
+
 /// A menu row with a switch at its end, and `hint` under its label: a click anywhere on it
 /// turns `on` over. One control; the switch is only drawn, as in the lyrics menu's.
-fn switch_row(ui: &mut Ui, mark: char, on: &mut bool, label: &str, hint: Option<&str>) -> egui::Response {
+pub(super) fn switch_row(ui: &mut Ui, mark: char, on: &mut bool, label: &str, hint: Option<&str>) -> egui::Response {
     // The label and hint wrap: in some languages they don't fit on one line beside the switch.
     let w = ui.available_width();
     let label_g = ui.painter().layout(label.to_owned(), theme::regular(14.0), theme::text(), w - 89.0);
@@ -5583,11 +6384,7 @@ fn switch_row(ui: &mut Ui, mark: char, on: &mut bool, label: &str, hint: Option<
     if h > 0.0 {
         ui.painter().rect_filled(rect, theme::menu_item_radius(), theme::glass(0.08 * h));
     }
-    let t = theme::anim_bool(ui.ctx(), resp.id.with("t"), value, 0.16);
-    let track = Rect::from_center_size(pos2(rect.right() - 27.0, rect.top() + 17.0), vec2(32.0, 18.0));
-    let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
-    ui.painter().rect_filled(track, 9.0, theme::lerp_color(theme::glass(0.16 + 0.06 * h), accent, t));
-    ui.painter().circle_filled(pos2(egui::lerp(track.left() + 9.0..=track.right() - 9.0, t), track.center().y), 7.0, Color32::WHITE);
+    paint_switch(ui, &resp, Rect::from_center_size(pos2(rect.right() - 27.0, rect.top() + 17.0), vec2(32.0, 18.0)), value);
     let x = rect.left() + 38.0;
     widgets::icon_at(ui, pos2(rect.left() + 20.0, rect.top() + 17.0), mark, 15.0, theme::text_dim());
     let label_h = label_g.size().y;
@@ -5596,6 +6393,21 @@ fn switch_row(ui: &mut Ui, mark: char, on: &mut bool, label: &str, hint: Option<
         ui.painter().galley(pos2(x, rect.top() + 9.0 + label_h), g, theme::text_faint());
     }
     resp
+}
+
+/// A menu row's switch at `track`, for the row `resp`.
+pub(super) fn paint_switch(ui: &Ui, resp: &egui::Response, track: Rect, on: bool) {
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+    let t = theme::anim_bool(ui.ctx(), resp.id.with("t"), on, 0.16);
+    let accent = ui.ctx().data(|d| d.get_temp::<Color32>(egui::Id::unique("accent"))).unwrap_or(theme::RED);
+    ui.painter().rect_filled(track, 9.0, theme::lerp_color(theme::glass(0.16 + 0.06 * h), accent, t));
+    ui.painter().circle_filled(pos2(egui::lerp(track.left() + 9.0..=track.right() - 9.0, t), track.center().y), 7.0, if t < 0.5 { Color32::WHITE } else { knob_on(accent) });
+}
+
+/// A switched-on switch's knob: on a pale accent a white one would vanish into its track.
+fn knob_on(accent: Color32) -> Color32 {
+    let pale = accent.r() as u32 + accent.g() as u32 + accent.b() as u32 > 620;
+    if pale { Color32::from_gray(24) } else { Color32::WHITE }
 }
 
 /// An equalizer preset's name (`eq::PRESETS`'), in the app's language.
@@ -5628,6 +6440,9 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
                 app.set_eq();
             }
         });
+        // Whether the equalizer is on or off: off can be what the song is to have.
+        divider(ui);
+        remember_song_row(app, ui);
         ui.add_enabled_ui(app.eq_on, |ui| {
             divider(ui);
             setting_row(ui, tr!("settings-preset"), None, |ui| {
@@ -5666,20 +6481,34 @@ fn settings_equalizer(app: &mut App, ui: &mut Ui) {
 }
 
 fn settings_tempo(app: &mut App, ui: &mut Ui) {
-    let jam = app.jam.active();
-    settings_section(ui, tr!("settings-playback-speed"), None, jam.then(tempo_in_jam), |ui| {
+    let unused = tempo_unused(app.jam.active(), app.phone_plays());
+    settings_section(ui, tr!("settings-playback-speed"), None, unused, |ui| {
         setting_row(ui, tr!("settings-playback-speed"), Some(tr!("settings-playback-speed-desc")), |ui| {
             toggle(ui, &mut app.tempo_on, tr!("settings-playback-speed"));
         });
-        ui.add_enabled_ui(app.tempo_on && !jam, |ui| {
+        ui.add_enabled_ui(app.tempo_on && unused.is_none(), |ui| {
             use crate::audio::tempo::{MAX_SPEED, MIN_SPEED};
             divider(ui);
             setting_row_wide(ui, tr!("settings-speed"), None, SLIDER_W, |ui| {
-                step_slider(ui, &mut app.speed, (MIN_SPEED, MAX_SPEED, 0.05), Some(1.0), times, tr!("settings-speed"));
+                // An episode plays at the podcast speed, in the row below: this one stays the songs'.
+                let aside = if crate::ytm::podcasts() { app.song_sound.songs_speed_aside() } else { None };
+                step_slider(ui, aside.unwrap_or(&mut app.speed), (MIN_SPEED, MAX_SPEED, 0.05), Some(1.0), times, tr!("settings-speed"));
             });
+            if crate::ytm::podcasts() {
+                divider(ui);
+                setting_row_wide(ui, tr!("settings-podcast-speed"), Some(tr!("settings-podcast-speed-desc")), SLIDER_W, |ui| {
+                    let mut speed = app.podcast_speed();
+                    if step_slider(ui, &mut speed, (MIN_SPEED, MAX_SPEED, 0.05), Some(1.0), times, tr!("settings-podcast-speed")).changed() {
+                        app.set_podcast_speed(speed);
+                    }
+                });
+            }
             divider(ui);
             setting_row(ui, tr!("settings-keep-pitch"), Some(tr!("settings-keep-pitch-desc")), |ui| {
-                toggle(ui, &mut app.keep_pitch, tr!("settings-keep-pitch"));
+                let mut keep = app.sound().tempo.keeps_pitch();
+                if toggle(ui, &mut keep, tr!("settings-keep-pitch")).changed() {
+                    (app.keep_pitch, app.pitch_follows) = (keep, false);
+                }
             });
             divider(ui);
             setting_row_wide(ui, tr!("settings-transpose"), Some(tr!("settings-transpose-desc")), SLIDER_W, |ui| {
@@ -5689,9 +6518,15 @@ fn settings_tempo(app: &mut App, ui: &mut Ui) {
                 app.transpose = v.round() as i32;
             });
             divider(ui);
+            setting_row_wide(ui, tr!("settings-eq-bass-boost"), Some(tr!("settings-bass-desc")), SLIDER_W, |ui| {
+                let mut v = app.bass as f32;
+                step_slider(ui, &mut v, (0.0, 100.0, 5.0), Some(0.0), |v| effect_amount(v.round() as u8), tr!("settings-eq-bass-boost"));
+                app.bass = v.round() as u8;
+            });
+            divider(ui);
             setting_row_wide(ui, tr!("settings-reverb"), Some(tr!("settings-reverb-desc")), SLIDER_W, |ui| {
                 let mut v = app.reverb as f32;
-                step_slider(ui, &mut v, (0.0, 100.0, 5.0), Some(0.0), |v| reverb_amount(v.round() as u8), tr!("settings-reverb"));
+                step_slider(ui, &mut v, (0.0, 100.0, 5.0), Some(0.0), |v| effect_amount(v.round() as u8), tr!("settings-reverb"));
                 app.reverb = v.round() as u8;
             });
             divider(ui);
@@ -5707,12 +6542,92 @@ fn settings_tempo(app: &mut App, ui: &mut Ui) {
                     }
                 });
             });
+            divider(ui);
+            remember_song_row(app, ui);
         });
     });
 }
 
-pub(super) fn tempo_in_jam() -> &'static str {
-    tr!("settings-playback-speed-jam-note")
+/// "Remember for this song", in the equalizer's and the speed's settings: one switch, as
+/// both are remembered together.
+fn remember_song_row(app: &mut App, ui: &mut Ui) {
+    let own = app.song_sound.is_own();
+    // Which song that is: Settings can cover the player.
+    let title = app.current().map(|t| t.title.clone());
+    ui.add_enabled_ui(title.is_some(), |ui| {
+        setting_row(ui, tr!("player-remember-song"), title.as_deref(), |ui| {
+            let mut on = own;
+            if toggle(ui, &mut on, tr!("player-remember-song")).changed() {
+                app.set_song_remembered(on);
+            }
+        });
+    });
+}
+
+/// Settings › Playback › Remembered songs: those with a sound of their own, and what it
+/// is, each with a button that forgets it. Only once there are any.
+fn settings_remembered(app: &mut App, ui: &mut Ui) {
+    // Before "Show all".
+    const SHOWN: usize = 8;
+    let count = app.song_sound.songs().len();
+    if count == 0 {
+        return;
+    }
+    let all_id = egui::Id::unique("remembered-songs-all");
+    // A search looks through all of them.
+    let all = filtering() || ui.data(|d| d.get_temp(all_id).unwrap_or(false));
+    settings_section(ui, tr!("settings-remembered-songs"), None, None, |ui| {
+        let mut forget = None;
+        for (i, song) in app.song_sound.songs().take(if all { count } else { SHOWN }).enumerate() {
+            if i > 0 {
+                divider(ui);
+            }
+            let desc = std::iter::once(song.artist.clone()).filter(|a| !a.is_empty()).chain(remembered_parts(song)).collect::<Vec<_>>().join(" · ");
+            setting_row(ui, &song.title, Some(&desc), |ui| {
+                if widgets::pill(ui, tr!("settings-remembered-forget"), None, false).clicked() {
+                    forget = Some(song.clone());
+                }
+            });
+        }
+        if let Some(song) = forget {
+            app.forget_song(&song);
+        }
+        if count > 1 {
+            divider(ui);
+            setting_row(ui, &tr!("settings-remembered-count", count = count), None, |ui| {
+                if widgets::pill(ui, tr!("settings-remembered-forget-all"), None, false).clicked() {
+                    app.forget_all_songs();
+                }
+                if !all && count > SHOWN && widgets::pill(ui, tr!("nav-show-all"), None, false).clicked() {
+                    ui.data_mut(|d| d.insert_temp(all_id, true));
+                }
+            });
+        }
+    });
+}
+
+/// What a remembered song is set to: "1.25×", "Reverb 40%", "Equalizer: Rock".
+fn remembered_parts(song: &super::song_sound::Saved) -> Vec<String> {
+    use crate::audio::eq;
+    let tempo = song.tempo.unwrap_or_default();
+    let mut parts: Vec<_> = super::shell::tempo_parts(tempo).collect();
+    let preset = if song.eq.on {
+        eq::preset_name(&song.eq.gains).map_or(tr!("settings-custom"), eq_preset_label)
+    } else {
+        tr!("ui-off")
+    };
+    parts.push(tr!("settings-remembered-eq", preset = preset));
+    parts
+}
+
+/// Why the speed and effects set here aren't heard, if they aren't: in a jam, or while a phone
+/// plays the music, which isn't told of them. They can't be changed then, unheard.
+pub(super) fn tempo_unused(jam: bool, on_phone: bool) -> Option<&'static str> {
+    if jam {
+        Some(tr!("settings-playback-speed-jam-note"))
+    } else {
+        on_phone.then(|| tr!("settings-playback-speed-phone-note"))
+    }
 }
 
 /// A speed as it's shown: 1×, 1.5×, 1.25×.
@@ -5720,8 +6635,8 @@ pub(super) fn times(v: f32) -> String {
     format!("{}×", (v * 100.0).round() / 100.0)
 }
 
-/// A reverb amount as it's shown: Off, 40%.
-pub(super) fn reverb_amount(n: u8) -> String {
+/// A reverb or bass amount as it's shown: Off, 40%.
+pub(super) fn effect_amount(n: u8) -> String {
     if n == 0 { tr!("ui-off").to_owned() } else { format!("{n}%") }
 }
 
@@ -5816,6 +6731,7 @@ fn normalization_desc(app: &App) -> String {
     use crate::audio::Normalize;
     let what = match app.normalize {
         Normalize::Off => return tr!("settings-normalization-off-desc").to_owned(),
+        Normalize::Loud => tr!("settings-normalization-loud-desc"),
         Normalize::Normal => tr!("settings-normalization-normal-desc"),
         Normalize::Quiet => tr!("settings-normalization-quiet-desc"),
     };
@@ -5898,11 +6814,12 @@ fn dropdown_list(ui: &mut Ui, max_height: f32, add: impl FnOnce(&mut Ui)) {
 
 /// A dropdown option: hover glass, and a check on the chosen one.
 pub(super) fn option_row(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
-    option_row_marked(ui, label, None, selected)
+    option_row_marked(ui, label, None, None, selected)
 }
 
-/// An option with an icon before it.
-fn option_row_marked(ui: &mut Ui, label: &str, mark: Option<char>, selected: bool) -> egui::Response {
+/// An option with an icon before it, or a value at its end, short of the check's place so
+/// that the values line up.
+fn option_row_marked(ui: &mut Ui, label: &str, mark: Option<char>, value: Option<&str>, selected: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
     let resp = widgets::named(resp, label).on_hover_cursor(egui::CursorIcon::PointingHand);
     let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
@@ -5915,7 +6832,11 @@ fn option_row_marked(ui: &mut Ui, label: &str, mark: Option<char>, selected: boo
         widgets::icon_at(ui, pos2(x + 8.0, rect.center().y), m, 15.0, theme::text_dim());
         x += 26.0;
     }
-    widgets::text_at(ui, pos2(x, rect.center().y - 9.0), label, font, theme::text(), rect.right() - 32.0 - x);
+    let mut right = rect.right() - 32.0;
+    if let Some(v) = value {
+        right = ui.painter().text(pos2(right, rect.center().y), Align2::RIGHT_CENTER, v, theme::regular(13.0), theme::text_dim()).left() - 12.0;
+    }
+    widgets::text_at(ui, pos2(x, rect.center().y - 9.0), label, font, theme::text(), right - x);
     if selected {
         widgets::icon_at(ui, pos2(rect.right() - 16.0, rect.center().y), theme::icon::CHECK, 15.0, theme::text());
     }
@@ -6103,9 +7024,7 @@ pub(super) fn toggle(ui: &mut Ui, on: &mut bool, name: &str) -> egui::Response {
     let knob_r = tl.knob.unwrap_or(20.0) / 2.0;
     let knob = pos2(egui::lerp(rect.left() + th / 2.0..=rect.right() - th / 2.0, t), rect.center().y);
     ui.painter().circle_filled(knob + vec2(0.0, 1.0), knob_r, theme::shade(0.25 * fade));
-    // On a pale accent a white knob would vanish into its track.
-    let pale = accent.r() as u32 + accent.g() as u32 + accent.b() as u32 > 620 && !tl.on_outline;
-    let on_knob = if pale { Color32::from_gray(24) } else { Color32::WHITE };
+    let on_knob = if tl.on_outline { Color32::WHITE } else { knob_on(accent) };
     ui.painter().circle_filled(knob, knob_r, theme::with_alpha(if tl.outline && t < 0.5 { theme::text_dim() } else if t < 0.5 { Color32::WHITE } else { on_knob }, fade));
     resp
 }
@@ -6195,7 +7114,7 @@ pub(super) fn keycap(ui: &Ui, right: egui::Pos2, key: &str) -> f32 {
     rect.left()
 }
 
-/// Theme preset gallery: one card per preset with its cover, name and creators.
+/// The app's own themes: one card each, with its name and creators.
 fn themes(app: &mut App, ui: &mut Ui, shown: &[&crate::preset::Preset]) {
     let mut picked = None;
     theme_grid(ui, |ui, w| {
@@ -6224,7 +7143,7 @@ fn theme_grid(ui: &mut Ui, cards: impl FnOnce(&mut Ui, f32)) {
 }
 
 /// Settings › Themes: the themes installed on top of the app's own. A right-click on one
-/// has Remove.
+/// has Remove, and Update while there's a newer version, which its card says.
 fn installed_themes(app: &mut App, ui: &mut Ui) {
     let shown: Vec<&crate::preset::Preset> = FILTER.with_borrow_mut(|f| {
         f.section = tr!("themes-installed").to_owned();
@@ -6236,19 +7155,23 @@ fn installed_themes(app: &mut App, ui: &mut Ui) {
     FILTER.with_borrow_mut(|f| f.total += shown.len());
     section_label(ui, tr!("themes-installed"), settings_value(None).as_deref());
     ui.add_space(12.0);
-    let (mut picked, mut removed) = (None, None);
+    let (mut picked, mut updated, mut removed) = (None, None, None);
     theme_grid(ui, |ui, w| {
         for p in &shown {
             let image = app.theme_image(&p.id);
             let by = if p.creators.is_empty() { String::new() } else { tr!("extra-theme-author", name = p.creators.join(", ")) };
             let tip = if p.source.is_empty() { String::new() } else { tr!("extra-theme-source", source = p.source.as_str()) };
-            let card = ThemeCard { name: &p.name, by: &by, tip: &tip, art: ThemeArt::Remote(image.as_deref()) };
+            let update = app.themes.updates.offered(&p.id);
+            let card = ThemeCard { name: &p.name, by: &by, tip: &tip, image: image.map(Into::into), badge: update.then(|| tr!("themes-update-available")) };
             let resp = theme_card_of(ui, card, w, app.theme_id == p.id, app.accent_color());
             if resp.clicked() {
                 picked = Some(p.id.clone());
             }
             widgets::right_click_menu(&resp).show(|ui| {
                 widgets::menu_body(ui, 170.0);
+                if update && widgets::menu_action(ui, Some(icon::DOWNLOAD), tr!("dialog-theme-update")) {
+                    updated = Some(p.id.clone());
+                }
                 if widgets::menu_action(ui, Some(icon::TRASH_2), tr!("themes-remove")) {
                     removed = Some(p.id.clone());
                 }
@@ -6258,17 +7181,20 @@ fn installed_themes(app: &mut App, ui: &mut Ui) {
     if let Some(id) = picked {
         app.theme_id = id;
     }
+    if let Some(id) = updated {
+        app.update_themes([id]);
+    }
     if let Some(id) = removed {
         app.remove_theme(&id);
     }
 }
 
-/// Settings › Themes: the most downloaded themes where they're shared, installed and
-/// changed to with a click, then the way to the rest and to a theme in a file. Without
-/// the list (not there yet, or not to be had) it's only those two. While the site has no
+/// Settings › Themes: the themes where they're shared, the most downloaded or the newest,
+/// but for those here already, installed and changed to with a click, then the way to the
+/// rest and to a theme in a file. Without the list, that's said. While the site has no
 /// address, it's only the theme in a file, under the themes.
 fn community_themes(app: &mut App, ui: &mut Ui) {
-    let Some(gallery) = crate::themes_site::gallery_url() else {
+    let Some(gallery) = themes_site::gallery_url() else {
         let import = FILTER.with_borrow_mut(|f| {
             f.section = tr!("settings-themes").to_owned();
             let import = f.words.is_empty() || words_match(&f.words, &f.section, tr!("themes-import"));
@@ -6283,12 +7209,20 @@ fn community_themes(app: &mut App, ui: &mut Ui) {
         }
         return;
     };
-    let title = tr!("themes-top");
-    // A search shows what's here already: it's the page itself that asks for the list.
-    let cards = if filtering() { app.top_themes_known() } else { app.top_themes(ui.ctx()) };
+    let title = tr!("themes-community");
+    // A search shows what's here already, of both lists: it's the page itself that asks for them.
+    let cards: Vec<(ThemeSort, themes_site::Card)> = if filtering() {
+        let popular = app.site_themes_known(ThemeSort::Popular);
+        let new: Vec<_> = app.site_themes_known(ThemeSort::New).into_iter().filter(|c| !popular.iter().any(|p| p.slug == c.slug)).map(|c| (ThemeSort::New, c)).collect();
+        popular.into_iter().map(|c| (ThemeSort::Popular, c)).chain(new).collect()
+    } else {
+        let tab = app.themes.tab;
+        app.site_themes(ui.ctx()).into_iter().map(|c| (tab, c)).collect()
+    };
+    let none = cards.is_empty();
     let (cards, browse, import) = FILTER.with_borrow_mut(|f| {
         f.section = title.to_owned();
-        let cards: Vec<_> = cards.into_iter().filter(|c| f.words.is_empty() || theme_match(&f.words, &f.section, &format!("{} {}", c.name, c.owner))).collect();
+        let cards: Vec<_> = cards.into_iter().filter(|(_, c)| !crate::preset::is_installed(&c.slug)).filter(|(_, c)| f.words.is_empty() || theme_match(&f.words, &f.section, &format!("{} {}", c.name, c.owner))).collect();
         let button = |label: &str| f.words.is_empty() || words_match(&f.words, &f.section, label);
         (cards, button(tr!("themes-browse")), button(tr!("themes-import")))
     });
@@ -6297,32 +7231,54 @@ fn community_themes(app: &mut App, ui: &mut Ui) {
     }
     FILTER.with_borrow_mut(|f| f.total += cards.len() + usize::from(browse) + usize::from(import));
     section_label(ui, title, settings_value(None).as_deref());
+    if !filtering() {
+        theme_tabs(app, ui);
+    }
     ui.add_space(12.0);
     if !cards.is_empty() {
-        let (mut picked, mut wanted) = (None, None);
+        let mut wanted = None;
+        let (now, offset) = (crate::unix_ms(), crate::ytmapi::utc_offset_minutes());
         theme_grid(ui, |ui, w| {
-            for c in &cards {
-                let image = c.image.as_deref().and_then(crate::themes_site::image_url);
-                let downloads = tr!("themes-downloads", count = c.downloads);
-                let by = if c.owner.is_empty() { downloads } else { tr!("themes-by-and-downloads", name = c.owner.as_str(), downloads = downloads) };
-                let card = ThemeCard { name: &c.name, by: &by, tip: "", art: ThemeArt::Remote(image.as_deref()) };
+            for (sort, c) in &cards {
+                let image = c.image.as_deref().and_then(themes_site::image_url);
+                // A new theme's age is always said in full: it's a long name that's cut.
+                let mut letters = c.owner.chars().count();
+                let mut by = theme_by(c, *sort, now, offset, letters);
+                while *sort == ThemeSort::New && letters > 1 && widgets::galley(ui, &by, theme::regular(12.0), Color32::PLACEHOLDER, f32::INFINITY).size().x > w - 4.0 {
+                    letters -= 1;
+                    by = theme_by(c, *sort, now, offset, letters);
+                }
+                let card = ThemeCard { name: &c.name, by: &by, tip: "", image: image.map(Into::into), badge: None };
                 if theme_card_of(ui, card, w, app.theme_id == c.slug, app.accent_color()).clicked() {
-                    // One that's here already is only picked.
-                    if crate::preset::is_installed(&c.slug) {
-                        picked = Some(c.slug.clone());
-                    } else {
-                        wanted = Some(c.slug.clone());
-                    }
+                    wanted = Some(c.slug.clone());
                 }
             }
         });
-        if let Some(id) = picked {
-            app.theme_id = id;
-        }
         if let Some(slug) = wanted {
             app.install_theme(slug, false);
         }
         ui.add_space(16.0);
+    } else if none && !filtering() {
+        if app.site_themes_coming() {
+            widgets::loader(ui);
+        } else {
+            ui.add(egui::Label::new(RichText::new(tr!("themes-failed-unreachable")).color(theme::text_dim())).wrap());
+            ui.add_space(12.0);
+            if pill(ui, tr!("ui-try-again"), None, false).clicked() {
+                app.retry_site_themes();
+                ui.ctx().request_repaint();
+            }
+        }
+        ui.add_space(16.0);
+    } else if !filtering() {
+        ui.add(egui::Label::new(RichText::new(tr!("themes-all-installed")).color(theme::text_dim())).wrap());
+        ui.add_space(16.0);
+    }
+    if !filtering() && let Some(loading) = app.more_site_themes() {
+        if ui.add_enabled_ui(!loading, |ui| widgets::pill_at_least(ui, tr!("themes-show-more"), None, false, ui.available_width())).inner.clicked() {
+            app.load_more_site_themes();
+        }
+        ui.add_space(12.0);
     }
     ui.horizontal(|ui| {
         if browse && pill(ui, tr!("themes-browse"), Some(icon::LINK), false).clicked() {
@@ -6334,6 +7290,51 @@ fn community_themes(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// Popular and New over the community's themes, with how many new ones the listener hasn't
+/// seen on the corner of New.
+fn theme_tabs(app: &mut App, ui: &mut Ui) {
+    let unseen = app.new_themes_count();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        for (sort, label) in [(ThemeSort::Popular, tr!("themes-popular")), (ThemeSort::New, tr!("themes-new"))] {
+            let resp = chip(ui, label, app.themes.tab == sort);
+            if resp.clicked() {
+                app.themes.tab = sort;
+            }
+            if sort == ThemeSort::New && unseen > 0 {
+                let accent = app.accent_color();
+                let g = widgets::galley(ui, &unseen_label(unseen), theme::semibold(11.0), theme::on_fill(accent), 40.0);
+                let size = vec2((g.size().x + 10.0).max(18.0), 18.0);
+                let badge = Rect::from_center_size(resp.rect.right_top() + vec2(-3.0, 2.0), size);
+                ui.painter().rect_filled(badge, badge.height() / 2.0, accent);
+                ui.painter().galley(badge.center() - g.size() / 2.0, g, theme::on_fill(accent));
+            }
+        }
+    });
+}
+
+/// A number of themes not seen yet, short enough for the corner of a tab.
+fn unseen_label(count: usize) -> String {
+    if count > 9 { "9+".to_owned() } else { count.to_string() }
+}
+
+/// The line under a shared theme's name: whom it's by and, by the list it's in, how often
+/// it was downloaded or how long it's been out. The name is no longer than `letters`.
+fn theme_by(c: &themes_site::Card, sort: ThemeSort, now: u64, offset: i32, letters: usize) -> String {
+    let (name, named) = (themes_site::shown(&c.owner, letters), !c.owner.is_empty());
+    match (sort, c.published) {
+        (ThemeSort::Popular, _) => {
+            let downloads = tr!("themes-downloads", count = c.downloads);
+            if named { tr!("themes-by-and-downloads", name = name, downloads = downloads) } else { downloads }
+        }
+        (ThemeSort::New, Some(at)) => {
+            let age = super::theme_store::age(at, now, offset);
+            if named { tr!("themes-by-and-age", name = name, age = age) } else { age }
+        }
+        (ThemeSort::New, None) => if named { tr!("extra-theme-author", name = name) } else { String::new() },
+    }
+}
+
 /// What a theme's card says and shows.
 struct ThemeCard<'a> {
     name: &'a str,
@@ -6341,22 +7342,27 @@ struct ThemeCard<'a> {
     by: &'a str,
     /// Said when pointed at, if anything.
     tip: &'a str,
-    art: ThemeArt<'a>,
-}
-
-/// Where a card's picture is from.
-enum ThemeArt<'a> {
-    /// A built-in theme's own screenshot, by its id.
-    Cover(&'a str),
-    /// A picture where themes are shared, if the theme has one there.
-    Remote(Option<&'a str>),
+    /// Its picture: the app's own for a built-in theme, else the one where themes are
+    /// shared, if it has one there.
+    image: Option<egui::ImageSource<'static>>,
+    /// Said over its picture, if anything.
+    badge: Option<&'a str>,
 }
 
 fn theme_card(ui: &mut Ui, p: &crate::preset::Preset, w: f32, selected: bool, accent: Color32) -> egui::Response {
     let by = if p.creators.is_empty() { tr!("extra-built-in").to_owned() } else { tr!("extra-theme-author", name = p.creators.join(", ")) };
     // Just where it comes from, on one small line: the card already has its name and maker.
     let tip = tr!("extra-theme-source", source = p.source.as_str());
-    theme_card_of(ui, ThemeCard { name: &p.name, by: &by, tip: &tip, art: ThemeArt::Cover(&p.id) }, w, selected, accent)
+    theme_card_of(ui, ThemeCard { name: &p.name, by: &by, tip: &tip, image: built_in_picture(&p.id), badge: None }, w, selected, accent)
+}
+
+/// A built-in theme's picture: the player with it on, the same song and line in each.
+fn built_in_picture(id: &str) -> Option<egui::ImageSource<'static>> {
+    match id {
+        "aeri" => Some(("bytes://theme/aeri.webp", include_bytes!("../../assets/themes/previews/aeri.webp")).into()),
+        "classic" => Some(("bytes://theme/classic.webp", include_bytes!("../../assets/themes/previews/classic.webp")).into()),
+        _ => None,
+    }
 }
 
 fn theme_card_of(ui: &mut Ui, card: ThemeCard, w: f32, selected: bool, accent: Color32) -> egui::Response {
@@ -6371,38 +7377,34 @@ fn theme_card_of(ui: &mut Ui, card: ThemeCard, w: f32, selected: bool, accent: C
     let img = Rect::from_min_size(rect.min, vec2(w, img_h));
     let painter = ui.painter();
     painter.rect_filled(rect.expand(6.0), theme::corner(16.0), theme::glass(0.04 * h + 0.06 * s));
-    let cover = if let ThemeArt::Cover(id) = card.art { crate::preset::cover(id).map(|bytes| (id, bytes)) } else { None };
-    match cover {
-        Some((id, bytes)) => {
-            egui::Image::from_bytes(format!("bytes://theme-cover/{id}.jpg"), bytes)
-                .corner_radius(theme::corner(10.0))
-                .paint_at(ui, img);
-        }
-        None => {
-            // The built-in look has no screenshot: a small abstract of it instead.
-            painter.rect_filled(img, theme::corner(10.0), Color32::from_rgb(22, 18, 28));
-            let c = img.center();
-            painter.circle_filled(c - vec2(w * 0.18, 0.0), img_h * 0.42, theme::with_alpha(accent, 0.35));
-            painter.circle_filled(c + vec2(w * 0.2, img_h * 0.1), img_h * 0.36, theme::with_alpha(Color32::from_rgb(110, 80, 200), 0.3));
-            painter.rect_filled(Rect::from_center_size(c - vec2(w * 0.22, 0.0), Vec2::splat(img_h * 0.42)), 6.0, theme::glass_panel(0.25));
-            for (i, len) in [0.34f32, 0.42, 0.28].iter().enumerate() {
-                let y = c.y - img_h * 0.12 + i as f32 * img_h * 0.13;
-                let a = if i == 1 { 0.9 } else { 0.35 };
-                painter.rect_filled(Rect::from_min_size(pos2(c.x - w * 0.02, y), vec2(w * len, img_h * 0.07)), 4.0, theme::with_alpha(Color32::WHITE, a));
-            }
-            // Over it once it's loaded, cropped to the card: until then, or without one, the abstract.
-            if let ThemeArt::Remote(Some(url)) = card.art
-                && let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(url).load_for_size(ui.ctx(), img.size())
-            {
-                let (have, want) = (texture.size.x / texture.size.y.max(1.0), img.width() / img.height());
-                let part = if have > want { vec2(want / have, 1.0) } else { vec2(1.0, have / want.max(f32::EPSILON)) };
-                let uv = Rect::from_center_size(pos2(0.5, 0.5), part);
-                egui::Image::from_texture(texture).uv(uv).corner_radius(theme::corner(10.0)).paint_at(ui, img);
-            }
-        }
+    // A small abstract of the look, for a theme with no picture.
+    painter.rect_filled(img, theme::corner(10.0), Color32::from_rgb(22, 18, 28));
+    let c = img.center();
+    painter.circle_filled(c - vec2(w * 0.18, 0.0), img_h * 0.42, theme::with_alpha(accent, 0.35));
+    painter.circle_filled(c + vec2(w * 0.2, img_h * 0.1), img_h * 0.36, theme::with_alpha(Color32::from_rgb(110, 80, 200), 0.3));
+    painter.rect_filled(Rect::from_center_size(c - vec2(w * 0.22, 0.0), Vec2::splat(img_h * 0.42)), 6.0, theme::glass_panel(0.25));
+    for (i, len) in [0.34f32, 0.42, 0.28].iter().enumerate() {
+        let y = c.y - img_h * 0.12 + i as f32 * img_h * 0.13;
+        let a = if i == 1 { 0.9 } else { 0.35 };
+        painter.rect_filled(Rect::from_min_size(pos2(c.x - w * 0.02, y), vec2(w * len, img_h * 0.07)), 4.0, theme::with_alpha(Color32::WHITE, a));
+    }
+    // Over it once it's loaded, cropped to the card: until then, or without one, the abstract.
+    if let Some(image) = card.image
+        && let Ok(egui::load::TexturePoll::Ready { texture }) = egui::Image::new(image).load_for_size(ui.ctx(), img.size())
+    {
+        let (have, want) = (texture.size.x / texture.size.y.max(1.0), img.width() / img.height());
+        let part = if have > want { vec2(want / have, 1.0) } else { vec2(1.0, have / want.max(f32::EPSILON)) };
+        let uv = Rect::from_center_size(pos2(0.5, 0.5), part);
+        egui::Image::from_texture(texture).uv(uv).corner_radius(theme::corner(10.0)).paint_at(ui, img);
     }
     if h > 0.0 {
         painter.rect_filled(img, theme::corner(10.0), theme::glass(0.06 * h));
+    }
+    if let Some(text) = card.badge {
+        let g = widgets::galley(ui, text, theme::semibold(12.0), theme::on_fill(accent), w - 60.0);
+        let badge = Rect::from_min_size(img.min + vec2(8.0, 8.0), g.size() + vec2(16.0, 8.0));
+        painter.rect_filled(badge, badge.height() / 2.0, accent);
+        painter.galley(badge.center() - g.size() / 2.0, g, theme::on_fill(accent));
     }
     if s > 0.0 {
         painter.rect_stroke(img.expand(2.0), theme::corner(12.0), egui::Stroke::new(2.5, theme::with_alpha(Color32::WHITE, s)), egui::StrokeKind::Outside);
@@ -6426,15 +7428,71 @@ mod settings_search_tests {
     use super::*;
 
     #[test]
+    fn every_built_in_theme_has_its_own_picture() {
+        let mut seen = Vec::new();
+        for p in crate::preset::all() {
+            let Some(egui::ImageSource::Bytes { bytes, .. }) = built_in_picture(&p.id) else { panic!("no picture for {}", p.id) };
+            assert!(image::load_from_memory(&bytes).is_ok(), "{}", p.id);
+            assert!(!seen.contains(&bytes.to_vec()), "{}", p.id);
+            seen.push(bytes.to_vec());
+        }
+    }
+
+    #[test]
+    fn song_info_search_matches_labels_english_names_and_codes() {
+        use super::super::find::fold;
+        for query in ["Română", "romana", "Romanian", "RO", ""] {
+            assert!(song_info_matches("ro", "Română", "Romanian", &fold(query)));
+        }
+        assert!(song_info_matches("de", "German (Deutsch)", "German", "deutsch"));
+        assert!(song_info_matches("DE", "Germania", "Germany", "de"));
+        assert!(song_info_matches("DE", "Germania", "Germany", "germany"));
+        assert!(song_info_matches("zh-CN", "Chinese (Simplified)", "Chinese (Simplified)", "zh"));
+        assert!(song_info_matches("pt-BR", "Português (Brasil)", "Portuguese (Brazil)", "pt-br"));
+        assert!(!song_info_matches("RO", "România", "Romania", "germany"));
+    }
+
+    #[test]
     fn lyrics_language_search_ignores_accents_and_accepts_codes() {
-        let ro = LyricsLanguage::new("ro", "Română".into());
-        let de = LyricsLanguage::new("de", "Germană".into());
+        let ro = LyricsLanguage::new("ro", "ro", "Română");
+        let de = LyricsLanguage::new("de", "de", "Germană");
         assert!(ro.matches("romana"));
         assert!(ro.matches(&super::super::find::fold("MÂNĂ")));
         assert!(de.matches("germana"));
         assert!(de.matches("de"));
         assert!(de.matches(""));
         assert!(!de.matches("romana"));
+    }
+
+    #[test]
+    fn lyrics_exceptions_accept_native_and_english_names_without_changing_the_label() {
+        use super::super::find::fold;
+        let ro = LyricsLanguage::new("ro", "ro", "Romanian");
+        assert!(ro.matches(&fold("ROMÂNĂ")));
+        assert!(ro.matches("romana"));
+        assert_eq!(ro.name, "Romanian");
+        let ja = LyricsLanguage::new("ja", "ja", "Japoneză");
+        for query in ["日本語", "Japanese", "japoneza", "ja"] {
+            assert!(ja.matches(&fold(query)), "{query}");
+        }
+        let zh = LyricsLanguage::new("zh", "zh-CN", "Chinese (Simplified)");
+        assert!(zh.matches("中文"));
+        assert_eq!(zh.name, "Chinese");
+        assert!(!zh.matches("simplified"));
+    }
+
+    #[test]
+    fn a_new_theme_says_how_old_it_is_and_never_its_downloads() {
+        let now = 1_798_515_650_948;
+        let card = |owner: &str, published| themes_site::Card { slug: "soft".into(), name: "Soft".into(), owner: owner.into(), image: None, downloads: 3, published };
+        assert_eq!(theme_by(&card("someone", Some(now)), ThemeSort::New, now, 0, 40), "by someone · today");
+        assert_eq!(theme_by(&card("", Some(now)), ThemeSort::New, now, 0, 40), "today");
+        assert_eq!(theme_by(&card("someone", None), ThemeSort::New, now, 0, 40), "by someone");
+        assert_eq!(theme_by(&card("", None), ThemeSort::New, now, 0, 40), "");
+        assert_eq!(theme_by(&card("someone", Some(now)), ThemeSort::Popular, now, 0, 40), "by someone · 3 downloads");
+        // Cut to fit, it's the name that's shorter.
+        assert_eq!(theme_by(&card("huancaromeronillsbrayan12-art", Some(now)), ThemeSort::New, now, 0, 10), "by huancarom… · today");
+        assert_eq!([1, 9, 10, 300].map(unseen_label), ["1", "9", "9+", "9+"]);
     }
 
     use super::settings_words as words;
@@ -6528,7 +7586,8 @@ mod settings_search_tests {
 
 #[cfg(test)]
 mod album_artist_tests {
-    use super::{by_album_artists, row_artists};
+    use super::{by_album_artists, page_artists, row_artists};
+    use crate::backend::Collection;
     use crate::model::Link;
 
     fn names(n: &[&str]) -> Vec<Link> {
@@ -6563,6 +7622,35 @@ mod album_artist_tests {
         assert_eq!(row_artists(&names(&["Lead", "Guest"]), None, true), (false, true));
         assert_eq!(row_artists(&names(&["Lead", "Guest"]), None, false), (false, false));
     }
+
+    /// Every episode on a show's page is by the show, so its rows don't repeat it; the
+    /// page's own artists are the channel it's from. An album's are still its own.
+    #[test]
+    fn a_shows_rows_dont_repeat_the_show() {
+        let page = |id: &str, is_album: bool| Collection {
+            id: id.to_owned(),
+            is_album,
+            save_id: None,
+            mix: None,
+            title: "Radiolab".to_owned(),
+            subtitle: String::new(),
+            artists: names(&["WNYC Studios"]),
+            description: None,
+            thumbs: Vec::new(),
+            tracks: Vec::new(),
+            album_credit_videos: Vec::new(),
+            set_ids: Vec::new(),
+            count: None,
+            owned: false,
+            sorts: Vec::new(),
+            suggestions_token: None,
+        };
+        let episode = [Link { name: "Radiolab".to_owned(), id: Some("MPSPPL1".to_owned()) }];
+        let show = page("MPSPPL1", false);
+        assert_eq!(row_artists(&episode, Some(&page_artists(&show)), true), (true, false));
+        assert_eq!(row_artists(&names(&["Someone"]), Some(&page_artists(&show)), true), (false, false));
+        assert_eq!(*page_artists(&page("MPREb_1", true)), names(&["WNYC Studios"]));
+    }
 }
 
 #[cfg(test)]
@@ -6576,8 +7664,19 @@ mod eq_preset_tests {
 }
 
 #[cfg(test)]
+mod tempo_tests {
+    #[test]
+    fn speed_and_effects_say_why_they_are_not_heard() {
+        use super::tempo_unused;
+        assert_eq!(tempo_unused(false, false), None);
+        let (jam, phone) = (tempo_unused(true, false).unwrap(), tempo_unused(false, true).unwrap());
+        assert!(jam != phone && !phone.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod speed_dial_tests {
-    use super::{CARD, CARD_WIDE, Card, Target, Track, speed_dial_columns, speed_dial_rows, speed_dial_two_rows, speed_dial_wide};
+    use super::{CARD, CARD_WIDE, Card, Target, Track, same_home_section, speed_dial_columns, speed_dial_rows, speed_dial_songs, speed_dial_two_rows, speed_dial_wide};
 
     fn item(video: bool) -> Card {
         Card { title: String::new(), subtitle: String::new(), thumbs: Vec::new(), target: Target::Song(Track { video, ..Default::default() }), round: false, links: Vec::new(), album: None }
@@ -6607,6 +7706,16 @@ mod speed_dial_tests {
         assert_eq!(speed_dial_rows(1, 6), 1);
     }
 
+    /// Hidden under one name, Listen again stays hidden under the other.
+    #[test]
+    fn hidden_listen_again_and_speed_dial_are_one_section() {
+        assert!(same_home_section("Listen again", "Speed dial"));
+        assert!(same_home_section("Speed dial", "Listen again"));
+        assert!(same_home_section("Covers", "Covers"));
+        assert!(!same_home_section("Listen again", "Quick picks"));
+        assert!(!same_home_section("Covers", "Speed dial"));
+    }
+
     /// With widescreen cards off, or no video in the shelf, the speed dial keeps its
     /// square columns, videos included.
     #[test]
@@ -6618,7 +7727,7 @@ mod speed_dial_tests {
     }
 
     /// Both rows sit in the same columns, so they scroll as one: one scroller, one offset,
-    /// and every page stop is a column's start in the top row and the bottom row alike.
+    /// and the same cut at the edges in the top row and the bottom row alike.
     #[test]
     fn widescreen_rows_share_their_columns() {
         let (song, video) = (item(false), item(true));
@@ -6648,6 +7757,16 @@ mod speed_dial_tests {
         assert!(!speed_dial_two_rows(&widths, shelf_width(9), 18.0));
         assert!(!speed_dial_two_rows(&[CARD_WIDE], shelf_width(6), 18.0));
     }
+
+    /// Shuffle plays the shelf's songs, not its artists, albums and playlists.
+    #[test]
+    fn shuffle_takes_only_the_songs() {
+        let song = |id: &str| Card { target: Target::Song(Track { id: id.into(), ..Default::default() }), ..item(false) };
+        let (a, artist, b) = (song("a"), Card { target: Target::Artist("UC1".into()), ..item(false) }, song("b"));
+        let ids: Vec<String> = speed_dial_songs(&[&a, &artist, &b]).into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert!(speed_dial_songs(&[&artist]).is_empty());
+    }
 }
 
 #[cfg(test)]
@@ -6655,7 +7774,7 @@ mod transfer_pick_tests {
     use super::*;
 
     fn rows(transfer_pick: bool) -> Rows {
-        Rows { current: Default::default(), playing: false, accent: Color32::RED, now: 0.0, hide_explicit: false, replays: false, transfer_pick, artist_column: false }
+        Rows { current: Default::default(), playing: false, accent: Color32::RED, now: 0.0, hide_explicit: false, hiding: Default::default(), replays: false, transfer_pick, artist_column: false }
     }
 
     /// While a transfer match is chosen, a song row picks its song; the header's Play,
@@ -6691,7 +7810,19 @@ mod transfer_pick_tests {
 
 #[cfg(test)]
 mod collection_duration_tests {
-    use super::collection_duration;
+    use super::{collection_duration, length_line};
+    use crate::backend::Collection;
+
+    #[test]
+    fn a_playlist_s_count_shows_once_and_its_length_when_all_of_it_is_here() {
+        let tracks = vec![crate::model::Track::default(); 2];
+        let playlist = Collection { count: Some(300), tracks: tracks.clone(), ..Default::default() };
+        assert_eq!(length_line(&playlist, 256, false).trim(), "");
+        assert_eq!(length_line(&playlist, 256, true), "4 min, 16 sec");
+        // An album's byline has no count.
+        let album = Collection { is_album: true, tracks, ..Default::default() };
+        assert_eq!(length_line(&album, 256, true), "2 songs • 4 min, 16 sec");
+    }
 
     #[test]
     fn uses_seconds_and_minutes_below_an_hour() {
@@ -6707,10 +7838,11 @@ mod collection_duration_tests {
     }
 
     #[test]
-    fn uses_days_and_hours_without_minutes() {
-        assert_eq!(collection_duration(86_400), "1 day");
-        assert_eq!(collection_duration(86_400 + 3 * 3_600 + 59 * 60 + 59), "1 day, 3 hr");
-        assert_eq!(collection_duration(2 * 86_400 + 3_600), "2 days, 1 hr");
+    fn stays_in_hours_and_minutes_from_a_day_up() {
+        assert_eq!(collection_duration(86_400), "24 hr");
+        assert_eq!(collection_duration(86_400 + 45 * 60), "24 hr, 45 min");
+        assert_eq!(collection_duration(86_400 + 3 * 3_600 + 59 * 60 + 59), "27 hr, 59 min");
+        assert_eq!(collection_duration(5 * 86_400 + 60), "120 hr, 1 min");
     }
 
     #[test]
@@ -6719,7 +7851,7 @@ mod collection_duration_tests {
         assert_eq!(collection_duration(59), "59 sec");
         assert_eq!(collection_duration(3_599), "59 min, 59 sec");
         assert_eq!(collection_duration(86_399), "23 hr, 59 min");
-        assert_eq!(collection_duration(86_400 + 5 * 60), "1 day");
+        assert_eq!(collection_duration(86_400 + 59), "24 hr");
     }
 }
 
@@ -6740,6 +7872,7 @@ mod song_grid_tests {
             accent: Color32::WHITE,
             now: 0.0,
             hide_explicit,
+            hiding: Default::default(),
             replays: false,
             transfer_pick: false,
             artist_column: false,
@@ -6846,6 +7979,11 @@ mod source_settings_tests {
 
     /// All the text drawn for the rows of `list`, in a search for `q`.
     fn rows_drawn(list: &[UserSource], q: &str) -> String {
+        rows_tested(list, q, &None)
+    }
+
+    /// `rows_drawn`, with a `test` of one of them.
+    fn rows_tested(list: &[UserSource], q: &str, test: &super::super::SourceTest) -> String {
         fn text(shape: &egui::Shape, out: &mut String) {
             match shape {
                 egui::Shape::Text(t) => {
@@ -6860,7 +7998,7 @@ mod source_settings_tests {
         let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
         let mut output = ctx.run_ui(raw, |ui| {
             FILTER.set(SettingsFilter { words: q.to_lowercase().split_whitespace().map(str::to_owned).collect(), ..Default::default() });
-            settings_section(ui, "Sources", None, None, |ui| assert_eq!(source_rows(ui, list), None));
+            settings_section(ui, "Sources", None, None, |ui| assert_eq!(source_rows(ui, list, test), (None, None)));
             FILTER.take();
         });
         output.textures_delta.clear();
@@ -6886,6 +8024,71 @@ mod source_settings_tests {
         assert!(drawn.contains("127.0.0.1") && !drawn.contains("My server"), "{drawn:?}");
         // With none, there are no rows.
         assert!(!rows_drawn(&[], "").contains("example.com"));
+    }
+
+    /// What a test found is said under the source it was of, wherever that has moved to, and
+    /// under no other; one of a source that's gone isn't said at all.
+    #[test]
+    fn a_test_is_said_under_the_source_it_was_of() {
+        let list = [source("https://example.com/t0ken", "First"), source("https://example.org/priv4te", "Second")];
+        let turned = [list[1].clone(), list[0].clone()];
+        let answered = tr!("settings-source-answered");
+        for (found, said) in [(None, tr!("settings-checking")), (Some(Ok(())), answered), (Some(Err(AddError::Declined)), source_error(AddError::Declined))] {
+            let test = Some((list[1].url.clone(), found));
+            let drawn = rows_tested(&list, "", &test);
+            assert_eq!(drawn.matches(said).count(), 1, "{drawn:?}");
+            assert!(drawn.find(said) > drawn.find("Second"), "{drawn:?}");
+            let drawn = rows_tested(&turned, "", &test);
+            assert!(drawn.find(said) > drawn.find("Second") && drawn.find(said) < drawn.find("First"), "{drawn:?}");
+            for secret in ["t0ken", "priv4te", "https://"] {
+                assert!(!drawn.contains(secret), "{secret} is in {drawn:?}");
+            }
+            // Nor where a search leaves its source out, or its source is gone.
+            assert!(!rows_tested(&list, "first", &test).contains(said));
+            assert!(!rows_tested(&list[..1], "", &test).contains(said));
+        }
+        // It's let go of then, once it's done; while it runs no other is started.
+        let done = Some((list[1].url.clone(), Some(Ok(()))));
+        for (test, list, kept) in [(done.clone(), &list[..], true), (done, &list[..1], false), (Some((list[1].url.clone(), None)), &list[..1], true)] {
+            let mut test = test;
+            forget_gone(&mut test, list);
+            assert_eq!(test.is_some(), kept);
+        }
+    }
+
+    /// Test asks for the source of its row to be tested, and for no change to the list; while
+    /// one runs, no row's does anything. The buttons keep clear of the name and the host in
+    /// the smallest window.
+    #[test]
+    fn a_test_is_asked_for_by_its_row_one_at_a_time() {
+        let list = [source("https://example.com/a", "First"), source("https://example.org/b", "Second")];
+        // The smallest window, less the page's margins and the card's.
+        let w = crate::MIN_SIZE[0] - 48.0 - 40.0;
+        let running = Some((list[0].url.clone(), None));
+        for (test, asked) in [(&None, Some(1)), (&running, None)] {
+            let ctx = egui::Context::default();
+            let (mut at, mut got) = (egui::Pos2::ZERO, Vec::new());
+            for frame in 0..6 {
+                let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                let events = match frame {
+                    3 => vec![egui::Event::PointerMoved(at), press(true)],
+                    4 => vec![press(false)],
+                    _ => Vec::new(),
+                };
+                let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w, 600.0))), events, ..Default::default() };
+                let mut output = ctx.run_ui(raw, |ui| got.push(source_rows(ui, &list, test)));
+                output.textures_delta.clear();
+                let texts: Vec<(String, Rect)> = output.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some((t.galley.text().to_owned(), t.visual_bounding_rect())) } else { None }).collect();
+                let of = |said: &str| texts.iter().filter(|(text, _)| text == said).map(|(_, r)| *r).collect::<Vec<_>>();
+                let buttons = of(tr!("settings-test"));
+                assert_eq!(buttons.len(), 2, "{texts:?}");
+                at = buttons[1].center();
+                let left = of("↑")[1].left();
+                assert!(left > of("example.org")[0].right() && left > 200.0 && buttons[1].right() < w, "{texts:?}");
+            }
+            assert!(got.iter().all(|(change, _)| change.is_none()));
+            assert_eq!(got.iter().filter_map(|(_, test)| *test).collect::<Vec<_>>(), asked.into_iter().collect::<Vec<_>>());
+        }
     }
 
     #[test]

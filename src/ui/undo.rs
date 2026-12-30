@@ -1,8 +1,8 @@
 //! Undo for what has no button to take it back: songs out of the queue, the queue
-//! cleared, songs out of your playlist, a like taken away, a playlist deleted. The toast
-//! saying so has the Undo (Ctrl+Z too, while it shows). YouTube Music is only told once
-//! the toast goes, the next one comes or the app closes: until then it's all here, and
-//! Undo just puts it back as it was.
+//! cleared, songs out of your playlist, a like taken away, a playlist deleted, a song's own
+//! sound forgotten. The toast saying so has the Undo (Ctrl+Z too, while it shows). YouTube
+//! Music is only told once the toast goes, the next one comes or the app closes: until
+//! then it's all here, and Undo just puts it back as it was.
 
 use std::collections::HashMap;
 
@@ -10,7 +10,7 @@ use crate::backend::{Library, Req, UnlikeVersions};
 use crate::model::{Card, Target, Track};
 
 use super::lists::{self, LIBRARY_SONGS, LIKED_MUSIC, Lists, Taken, Unliked};
-use super::{App, LibTab, Page, queue, saved};
+use super::{App, HISTORY_LIST, LibTab, Page, queue, saved};
 
 pub enum Undo {
     Queue(queue::Saved),
@@ -20,6 +20,9 @@ pub enum Undo {
     Removal { id: String, rows: Vec<Taken> },
     /// A playlist deleted, and its card with its place in the library.
     Delete { id: String, card: Option<(usize, Card)> },
+    /// A song the quick add put into `playlist`: its toast offers Change, which opens the
+    /// dialog to tick another and untick that one. YouTube Music has it.
+    Added { track: Track, playlist: String },
     /// A song, album or playlist removed from the library.
     RemoveFromLibrary {
         target: Box<Target>,
@@ -33,16 +36,28 @@ pub enum Undo {
         /// should that one go through, Undo must save it again on YouTube Music too.
         after_removal: bool,
     },
+    /// Songs whose own sound was forgotten, with their places in the list.
+    SongSound(Vec<(usize, super::song_sound::Saved)>),
 }
 
 impl Undo {
+    /// What the toast's button says, and its tooltip: Change, which undoes nothing by
+    /// itself, has none.
+    pub(super) fn button(&self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Undo::Added { .. } => (crate::tr!("ui-change"), None),
+            _ => (crate::tr!("ui-undo"), Some(crate::tr!("ui-undo-shortcut"))),
+        }
+    }
+
     /// What tells YouTube Music, now that it stands.
     fn into_req(self) -> Option<Req> {
         match self {
-            Undo::Queue(_) => None,
+            Undo::Queue(_) | Undo::SongSound(_) => None,
             Undo::Unlike { send, .. } => Some(*send),
             Undo::Removal { id, rows } => Some(Req::RemoveFromPlaylist { items: items(&rows), playlist_id: id }),
             Undo::Delete { id, .. } => Some(Req::DeletePlaylist(id)),
+            Undo::Added { .. } => None,
             Undo::RemoveFromLibrary { target, .. } => Some(Req::SaveToLibrary { target: *target, save: false }),
         }
     }
@@ -582,6 +597,24 @@ impl App {
         matches!(&self.undo, Some(Undo::Removal { id: p, rows }) if p == id && rows.iter().any(|r| r.track.id == video_id))
     }
 
+    /// Song `video_id` goes back into playlist `id`, if the Undo standing is for taking it
+    /// out. Songs taken out with it stay out: YouTube Music is told of those now.
+    pub(super) fn undo_removal(&mut self, id: &str, video_id: &str) -> bool {
+        let others = match &self.undo {
+            Some(Undo::Removal { rows, .. }) if self.removal_pending(id, video_id) => {
+                items(rows).into_iter().filter(|(v, _)| v != video_id).collect::<Vec<_>>()
+            }
+            _ => return false,
+        };
+        self.undo();
+        if !others.is_empty() {
+            self.lists.out_again(id, &others);
+            self.after_put_back(id);
+            self.backend.request(Req::RemoveFromPlaylist { playlist_id: id.to_owned(), items: others });
+        }
+        true
+    }
+
     /// Settled before playlist `id` changes order: rows put back go by the rows near them.
     pub(super) fn settle_removal(&mut self, id: &str) {
         if matches!(&self.undo, Some(Undo::Removal { id: p, .. }) if p == id) {
@@ -606,13 +639,19 @@ impl App {
         let Some(undo) = self.undo.take() else { return };
         match undo {
             Undo::Queue(_) if self.jam.guest() => self.toast(crate::tr!("jam-host-only-queue")),
+            // It was the queue here, not the phone's.
+            Undo::Queue(_) if self.queue_is_phones() => self.toast(crate::tr!("status-queue-changed")),
             Undo::Queue(saved) => {
                 let source = &self.queue_source;
-                let Some(go_on) = self.queue.restore(saved, |id| matches!(source, Some(Target::Playlist(p)) if p == id)) else {
+                let playing_it = |id: &str| id == HISTORY_LIST || matches!(source, Some(Target::Playlist(p)) if p == id);
+                let Some(go_on) = self.queue.restore(saved, playing_it) else {
                     return self.toast(crate::tr!("status-queue-changed"));
                 };
                 // Its load ended or gave way to another meanwhile: nothing more comes.
-                let live = self.queue.fill.as_ref().is_some_and(|f| self.receiving(&f.id) && self.opened(&f.id).is_some_and(|o| o.load == f.load));
+                let live = self.queue.fill.as_ref().is_some_and(|f| match f.id.as_str() {
+                    HISTORY_LIST => self.history_queue.as_ref().is_some_and(|(load, pages)| *load == f.load && pages.more()),
+                    id => self.receiving(id) && self.opened(id).is_some_and(|o| o.load == f.load),
+                });
                 if !live {
                     self.queue.fill = None;
                 }
@@ -652,6 +691,14 @@ impl App {
                     _ => self.request_library(),
                 }
             }
+            Undo::Added { track, playlist } => {
+                self.toast = None;
+                // The mini player has no room for the dialog.
+                if self.mini.busy() {
+                    self.apply(super::Action::Mini(false));
+                }
+                self.pick_playlist(vec![track], Some(playlist));
+            }
             Undo::RemoveFromLibrary { target, album_id, card, rows, after_removal } => {
                 self.toast = None;
                 // Removed again while an earlier removal is on its way: saved after that one,
@@ -661,6 +708,10 @@ impl App {
                     self.backend.request(Req::SaveToLibrary { target: save, save: true });
                 }
                 self.put_back_library(&target, LibraryTaken { album_id, card, rows });
+            }
+            Undo::SongSound(songs) => {
+                self.toast = None;
+                self.songs_put_back(songs);
             }
         }
     }

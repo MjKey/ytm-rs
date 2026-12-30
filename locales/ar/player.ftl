@@ -6,6 +6,7 @@ player-time-show-left = { $time }. عرض الوقت المتبقي
 player-time-show-length = { $time }. عرض مدة الأغنية
 # For screen readers, a song marked E: { $title } is its title.
 player-song-explicit = { $title }، محتوى صريح
+player-live = مباشر
 
 # From the interface-wide catalog (#228).
 player-full-screen = ملء الشاشة
@@ -15,6 +16,11 @@ player-with-shortcut = { $action } ({ $key })
 player-fit-video = ملاءمة الشاشة
 player-fill-video = ملء مساحة الشاشة
 player-comments = التعليقات
+player-likes = الإعجابات · { $shown }
+# YouTube's graph of the parts of a song people play again, shown over the progress line.
+player-most-replayed = الأكثر إعادة
+# The time tip over the progress line, at that graph's highest part. { $time } is like 0:58.
+player-most-replayed-at = الأكثر إعادة · { $time }
 player-related = ذات صلة
 player-loading-related = جارٍ تحميل المحتوى ذي الصلة…
 player-no-related = لا يوجد محتوى ذو صلة لهذه الأغنية
@@ -63,10 +69,22 @@ player-pitch-semitones = { $count ->
    *[other] { $pitch } نصف درجة
 }
 player-reverb-amount = الصدى { $percent }%
+player-bass-amount = الجهير +{ $percent }%
+player-vibe-slowed = Slowed
+player-vibe-daycore = Daycore
+player-vibe-nightcore = Nightcore
+player-vibe-sped-up = مُسرَّع
+player-sound-saved = محفوظ لهذه الأغنية
+player-remember-song = تذكّر لهذه الأغنية
 player-playing-playlist = التشغيل من قائمة التشغيل
 player-playing-album = التشغيل من الألبوم
 player-playing-artist = التشغيل من الفنّان
 player-playing-podcast = التشغيل من البودكاست
+player-playing-library = التشغيل من المكتبة
+player-playing-search = التشغيل من البحث
+player-playing-radio = التشغيل من الراديو
+player-playing-from = التشغيل من
+player-reshuffle = إعادة الخلط
 player-shuffle-on = التشغيل العشوائي مفعّل
 player-shuffle-off = التشغيل العشوائي متوقف
 player-repeat-off = التكرار متوقف
@@ -87,3 +105,32 @@ player-sleep-timer = مؤقت النوم
 player-sleep-off = متوقف
 player-sleep-minutes = { $minutes } د
 player-sleep-song-end = نهاية الأغنية
+player-search-lyrics = البحث عن الكلمات…
+player-reset-lyrics = إعادة الكلمات التلقائية
+# Sing: turns the singer down so you can sing along
+sing = غنِّ
+sing-tip = غنِّ مع الأغنية: اخفض صوت المغنّي
+sing-unavailable = الغناء غير متاح للبودكاست أو البث المباشر أو المقاطع ذات المدة غير المعروفة
+sing-intro = يخفض الغناء صوت المغنّي حتى تغنّي مع أي أغنية.
+sing-download = يحتاج إلى تنزيل لمرة واحدة بحجم { $size }.
+sing-local = يعمل على هذا الجهاز: لا يُرسل شيء إلى أي مكان.
+sing-off-idle = لا يعمل شيء أثناء إيقافه.
+sing-install = تنزيل
+sing-downloading = جارٍ تنزيل { $done } من { $total }
+sing-cancel = إلغاء
+sing-install-failed = لم يكتمل التنزيل: { $error }
+sing-damaged = تلف بعض ملفات الغناء. نزّلها مرة أخرى لإصلاحها.
+sing-turn-on = تشغيل
+sing-turn-off = إيقاف
+sing-reset = إعادة ضبط
+sing-vocals = الأصوات
+sing-preparing = جارٍ تجهيز الأصوات…
+sing-full = الأصوات كاملة: لا يعمل شيء.
+sing-failed = توقّف الغناء: { $error }
+sing-out-of-step = لم تتوافق الأصوات مع هذه الأغنية، لذا تُشغَّل كما هي.
+sing-jam = تسمع هذا أنت فقط، وليس الآخرون في الجلسة.
+sing-model = أي أصوات
+sing-model-all = كل الأصوات
+sing-model-lead = الصوت الرئيسي فقط
+sing-model-all-desc = يزيل كل صوت، بما في ذلك الأصوات المساندة.
+sing-model-lead-desc = يبقي الأصوات المساندة والتناغمات. قد يبقى صوت رئيسي مضاعف أو متعدد الطبقات.

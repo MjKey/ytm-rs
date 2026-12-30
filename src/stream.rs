@@ -5,7 +5,8 @@
 //! waiting on, so playback start and seeks are served first and the rest fills in
 //! around them. Reads of a missing block block until it arrives (or the download fails).
 //!
-//! An HLS stream (`Media::Segments`) is buffered the same way, a segment per block.
+//! An HLS stream (`Media::Segments`) is buffered the same way, a segment per block, and so
+//! is a DASH stream of one of the user's own sources (`Media::Fragments`).
 //!
 //! Several readers may share one buffer (the audio engine opens a second, seekable
 //! decoder when the user seeks); the download stops once the last reader is dropped.
@@ -41,13 +42,27 @@ pub const SOURCE_MAX: u64 = 2 * 1024 * 1024 * 1024;
 /// How much of a source's file is read to tell what it is (`probe_source`): an Ogg says
 /// what it holds 28 bytes in.
 const SOURCE_HEAD: usize = 64;
+/// The largest segment of a source's DASH stream: ten seconds and more of stereo at 24 bits
+/// and 192 kHz that wouldn't compress at all.
+const FRAGMENT_MAX: usize = 16 * 1024 * 1024;
+/// The largest init segment of one: what it says of the audio takes a kilobyte or two.
+const INIT_MAX: usize = 256 * 1024;
 /// googlevideo occasionally starts rejecting a URL partway through (HTTP 403);
 /// a freshly resolved URL for the same video resumes the download.
-const MAX_REFRESHES: u32 = 2;
+pub(crate) const MAX_REFRESHES: u32 = 2;
+/// Total URL refreshes allowed across an entire stream when downloads make progress
+/// between 403s (e.g. long mixes or expiring URLs), while consecutive no-progress 403s
+/// still stop after `MAX_REFRESHES`.
+const MAX_TOTAL_REFRESHES: u32 = 8;
 /// A prefetch only fetches this much (~10 s of audio at 256 kbps, two HLS segments)
 /// until playback actually opens it: enough to start at once, without holding a whole
 /// extra song in memory.
 const HEAD_BLOCKS: usize = 2;
+/// Blocks past a prefetch's start that a peeking reader (`warm_at`) may have fetched. A
+/// seek by the file's index needs one or two; one without (a WebM with no `Cues`) scans
+/// forward block by block, and would fetch nearly the whole song for a Play that may not
+/// come: past this, the peek gives up.
+const PEEK_BLOCKS: usize = 3;
 /// Files larger than this (about 20 minutes at 256 kbps: long mixes, whole albums in
 /// one video) aren't kept whole. Each reader keeps a window around where it reads,
 /// `AHEAD` blocks forward (about 5 minutes at 256 kbps) and `BEHIND` back; the rest is dropped and
@@ -72,6 +87,7 @@ fn block_count(total: u64) -> usize {
 }
 
 /// What a download fetches.
+#[derive(Clone)]
 pub enum Media {
     /// One file, in ranges: `FIRST` bytes, then `BLOCK`s.
     File(String),
@@ -86,10 +102,28 @@ pub enum Media {
     Segments(Vec<String>),
     /// HLS segments carrying audio and video in MPEG-TS. Only the AAC is buffered.
     TransportStream(Vec<String>),
+    /// A live HLS playlist whose segments keep arriving over time.
+    LiveHls(Box<LiveHls>),
+/// The segments of a DASH stream one of the user's own sources pointed at, one block
+/// each, asked for as `Source` is.
+    Fragments { urls: Vec<String>, local: bool },
+}
+
+/// Parameters for [`Media::LiveHls`].
+#[derive(Clone)]
+pub struct LiveHls {
+    pub media_url: String,
+    pub media_sequence: u64,
+    pub target_duration_s: f64,
+    pub initial_segments: Vec<String>,
+    pub transport_stream: bool,
 }
 
 /// Resolves fresh URLs for the same video and format.
 pub type Refresh = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = anyhow::Result<Media>> + Send>> + Send + Sync>;
+
+/// Hears that a download was refused, and whether on every fresh URL too.
+type OnRefused = Box<dyn FnOnce(bool) + Send>;
 
 pub struct DownloadFailure {
     pub reason: String,
@@ -114,6 +148,13 @@ struct Inner {
     /// what's near these).
     wants: Vec<(u64, usize)>,
     windowed: bool,
+    /// How many blocks around a reader a windowed file keeps (`AHEAD`, `BEHIND`; less of a
+    /// source's large segments, `take_in`).
+    ahead: usize,
+    behind: usize,
+    /// A source's segments: how many bytes of them came, and the largest there was.
+    came: u64,
+    largest: u64,
     /// Blocks fetched at least once, and how many: the download counts as finished
     /// once each was, even if a windowed file has dropped some since.
     ever: Vec<bool>,
@@ -122,12 +163,15 @@ struct Inner {
     head: usize,
     /// A reader that plays it has opened it.
     played: bool,
+    /// Blocks past `limit` a peeking reader read (`StreamReader::peeking`), which the
+    /// workers fetch too.
+    peeked: Vec<usize>,
 }
 
 impl Inner {
     /// Whether block `i` belongs in memory now.
     fn in_window(&self, i: usize) -> bool {
-        !self.windowed || self.wants.is_empty() || self.wants.iter().any(|&(_, w)| i + BEHIND >= w && i < w + AHEAD)
+        !self.windowed || self.wants.is_empty() || self.wants.iter().any(|&(_, w)| i + self.behind >= w && i < w + self.ahead)
     }
 }
 
@@ -147,6 +191,88 @@ impl Drop for Shared {
     }
 }
 
+/// Live HLS segments held at most (about a minute): a paused stream stops downloading there.
+const MAX_LIVE_SEGMENTS: usize = 12;
+
+/// How long a live playlist may go without listing anything new before it counts as failing.
+const LIVE_QUIET: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(60) };
+
+/// Bounded queue of live HLS audio segments pushed by the playlist poller and consumed by `HlsSource`.
+pub struct LiveBuffer {
+    inner: Mutex<LiveInner>,
+    ready: Condvar,
+}
+
+struct LiveInner {
+    queue: std::collections::VecDeque<Bytes>,
+    ended: bool,
+    cancelled: bool,
+    error: Option<String>,
+}
+
+impl LiveBuffer {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(LiveInner {
+                queue: std::collections::VecDeque::new(),
+                ended: false,
+                cancelled: false,
+                error: None,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    pub(crate) fn push(&self, data: Bytes) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.cancelled || inner.ended {
+            return;
+        }
+        inner.queue.push_back(data);
+        self.ready.notify_all();
+    }
+
+    /// Holds all it should until some of it is played.
+    fn full(&self) -> bool {
+        self.inner.lock().unwrap().queue.len() >= MAX_LIVE_SEGMENTS
+    }
+
+    pub(crate) fn finish(&self) {
+        self.inner.lock().unwrap().ended = true;
+        self.ready.notify_all();
+    }
+
+    fn fail(&self, reason: String) {
+        self.inner.lock().unwrap().error = Some(reason);
+        self.ready.notify_all();
+    }
+
+    fn cancel(&self) {
+        self.inner.lock().unwrap().cancelled = true;
+        self.ready.notify_all();
+    }
+
+    /// Waits for and returns the next segment, `Ok(None)` when the broadcast ends, or `Err` on failure/cancel.
+    pub fn pop(&self) -> anyhow::Result<Option<Bytes>> {
+        let mut inner = self.inner.lock().unwrap();
+        loop {
+            if inner.cancelled {
+                anyhow::bail!("cancelled");
+            }
+            if let Some(seg) = inner.queue.pop_front() {
+                return Ok(Some(seg));
+            }
+            if let Some(err) = &inner.error {
+                anyhow::bail!("{err}");
+            }
+            if inner.ended {
+                return Ok(None);
+            }
+            inner = self.ready.wait(inner).unwrap();
+        }
+    }
+}
+
 pub struct Shared {
     inner: Mutex<Inner>,
     ready: Condvar,
@@ -155,13 +281,15 @@ pub struct Shared {
     pub duration_ms: u64,
     /// YouTube's loudness for this stream, in dB above its -14 LUFS target.
     pub loudness_db: Option<f32>,
+    /// That of the stream this one took over from (`carry_loudness`).
+    carried: std::sync::OnceLock<f32>,
     /// Opus in WebM (or Ogg, a saved .opus); otherwise AAC in MP4, ADTS in HLS segments, or
     /// a saved .mp3.
     pub opus: bool,
     /// A podcast feed's file (`Media::Feed`): MP3 mostly, which seeks by estimate,
     /// since an exact seek in MP3 reads every frame before the spot.
     pub feed: bool,
-    /// A file of one of the user's own sources (`Media::Source`): what it is (FLAC, ALAC or
+    /// Audio of one of the user's own sources (`Media::Source`, `Media::Fragments`): what it is (FLAC, ALAC or
     /// AAC in an MP4, WAV, MP3) is told by its start, never by what the source said of it.
     pub own: bool,
     /// How long the audio runs by the file itself, where that was read (`set_length`).
@@ -173,10 +301,19 @@ pub struct Shared {
     unreached: std::sync::atomic::AtomicBool,
     /// Not to be played from again (`retire`).
     retired: std::sync::atomic::AtomicBool,
+    /// A visionOS file (`mark_visionos_file`): what YouTube may refuse past its start.
+    visionos_file: std::sync::atomic::AtomicBool,
+    /// `gives_way`.
+    gives_way: std::sync::atomic::AtomicBool,
     /// Which of the user's sources its file is from (`set_from`).
     from: std::sync::OnceLock<u64>,
-    /// HLS: each segment's start (s). Its blocks are the segments.
+    /// HLS, and a source's DASH: each segment's start (s). Its blocks are the segments.
     pub segments: Option<Arc<[f64]>>,
+    /// Live HLS: unbounded stream of segments arriving in order.
+    pub live: Option<Arc<LiveBuffer>>,
+    /// A source's DASH stream (`own`, with `segments`): what its init segment says of it.
+    /// Without this, `segments` are YouTube's HLS.
+    fragments: Option<Arc<crate::dash::Track>>,
     /// Flips to true once the download task has stopped (complete, failed or cancelled).
     done: tokio::sync::watch::Sender<bool>,
     /// Wakes waiting workers: `limit` lifted, a reader moved or left, or stopped.
@@ -185,7 +322,10 @@ pub struct Shared {
     failed: Arc<std::sync::atomic::AtomicBool>,
     /// Told once when the download fails on HTTP 403s that fresh URLs didn't get past. Held
     /// while it runs: no other worker's failure is heard before it's done.
-    on_refused: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    on_refused: Mutex<Option<OnRefused>>,
+    /// Told once when the download fails, whatever the cause, before a reader hears of it.
+    /// Held while it runs, as `on_refused` is.
+    on_failed: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// `on_refused` was told.
     refusal_told: std::sync::atomic::AtomicBool,
     /// What the audio is and where it came from, for Song info.
@@ -196,30 +336,46 @@ impl Shared {
     /// A buffer for `total` bytes. `head_only` (a prefetch) fetches just the start until
     /// a reader opens it.
     pub fn new(total: u64, duration_ms: u64, loudness_db: Option<f32>, opus: bool, head_only: bool) -> Arc<Self> {
-        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, loudness_db, opus, false, false, None, head_only)
+        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, loudness_db, opus, false, false, None, None, None, head_only)
     }
 
     /// A buffer for a podcast feed's file of `total` bytes.
     pub fn feed(total: u64, duration_ms: u64, head_only: bool) -> Arc<Self> {
-        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, None, false, true, false, None, head_only)
+        Self::build(block_count(total), total, total > WINDOWED_FROM, duration_ms, None, false, true, false, None, None, None, head_only)
     }
 
     /// A buffer for a file of `total` bytes from one of the user's own sources. Its length
     /// isn't known before it's looked at (`look`, `set_length`), and nothing says how loud
     /// it is, so normalization leaves it as it is.
     pub fn source(total: u64, opus: bool, head_only: bool) -> Arc<Self> {
-        Self::build(block_count(total), total, total > WINDOWED_FROM, 0, None, opus, false, true, None, head_only)
+        Self::build(block_count(total), total, total > WINDOWED_FROM, 0, None, opus, false, true, None, None, None, head_only)
     }
 
     /// A buffer for an HLS stream's segments, starting at `starts` (s).
     pub fn segmented(starts: Vec<f64>, duration_ms: u64, loudness_db: Option<f32>, head_only: bool) -> Arc<Self> {
         // About as many segments (~7 s) as a windowed file has blocks (~8 s at 256 kbps).
         let windowed = starts.len() as u64 > WINDOWED_FROM / BLOCK;
-        Self::build(starts.len(), 0, windowed, duration_ms, loudness_db, false, false, false, Some(starts.into()), head_only)
+        Self::build(starts.len(), 0, windowed, duration_ms, loudness_db, false, false, false, Some(starts.into()), None, None, head_only)
+    }
+
+    /// A buffer for a live HLS stream whose segments arrive continuously.
+    pub fn live(loudness_db: Option<f32>) -> Arc<Self> {
+        Self::build(0, 0, false, 0, loudness_db, false, false, false, None, Some(Arc::new(LiveBuffer::new())), None, false)
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.live.is_some()
+    }
+
+    /// A buffer for the segments of a source's DASH stream, starting at `starts` (s). Kept
+    /// whole until they turn out to be too much for that (`take_in`).
+    pub fn fragmented(starts: Vec<f64>, length: Duration, track: Arc<crate::dash::Track>, head_only: bool) -> Arc<Self> {
+        Self::build(starts.len(), 0, false, length.as_millis() as u64, None, false, false, true, Some(starts.into()), None, Some(track), head_only)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build(n: usize, total: u64, windowed: bool, duration_ms: u64, loudness_db: Option<f32>, opus: bool, feed: bool, own: bool, segments: Option<Arc<[f64]>>, head_only: bool) -> Arc<Self> {
+    fn build(n: usize, total: u64, windowed: bool, duration_ms: u64, loudness_db: Option<f32>, opus: bool, feed: bool, own: bool, segments: Option<Arc<[f64]>>, live: Option<Arc<LiveBuffer>>, fragments: Option<Arc<crate::dash::Track>>, head_only: bool) -> Arc<Self> {
+
         let limit = if head_only { HEAD_BLOCKS.min(n) } else { n };
         LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Arc::new(Self {
@@ -235,15 +391,21 @@ impl Shared {
                 limit,
                 wants: Vec::new(),
                 windowed,
+                ahead: AHEAD,
+                behind: BEHIND,
+                came: 0,
+                largest: 0,
                 ever: vec![false; n],
                 fetched: 0,
                 head: limit,
                 played: false,
+                peeked: Vec::new(),
             }),
             ready: Condvar::new(),
             total,
             duration_ms,
             loudness_db,
+            carried: std::sync::OnceLock::new(),
             opus,
             feed,
             own,
@@ -251,12 +413,17 @@ impl Shared {
             seen: std::sync::OnceLock::new(),
             unreached: std::sync::atomic::AtomicBool::new(false),
             retired: std::sync::atomic::AtomicBool::new(false),
+            visionos_file: std::sync::atomic::AtomicBool::new(false),
+            gives_way: std::sync::atomic::AtomicBool::new(false),
             from: std::sync::OnceLock::new(),
             segments,
+            live,
+            fragments,
             done: tokio::sync::watch::Sender::new(false),
             changed: tokio::sync::Notify::new(),
             failed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             on_refused: Mutex::new(None),
+            on_failed: Mutex::new(None),
             refusal_told: std::sync::atomic::AtomicBool::new(false),
             info: std::sync::OnceLock::new(),
         })
@@ -300,6 +467,22 @@ impl Shared {
         self.retired.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// It's the visionOS player's file, not its HLS or another source's stream.
+    pub fn mark_visionos_file(&self) {
+        self.visionos_file.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn visionos_file(&self) -> bool {
+        self.visionos_file.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// There's a slower source behind this one that does as well: the download gets one
+    /// fresh URL, and goes on record however it fails (`on_refused`), so the song goes on
+    /// from there.
+    pub fn gives_way(&self) {
+        self.gives_way.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Which of the user's sources the file is from (`sources::Found::mark`), so a file
     /// that's no use is held against that source alone.
     pub fn set_from(&self, source: u64) {
@@ -308,6 +491,18 @@ impl Shared {
 
     pub fn from(&self) -> Option<u64> {
         self.from.get().copied()
+    }
+
+    /// A source's file goes on with a song that played from another stream, whose loudness
+    /// was `db`: it's the same recording, and is brought to the same level.
+    pub fn carry_loudness(&self, db: f32) {
+        let _ = self.carried.set(db);
+    }
+
+    /// How loud the song is for normalization: by YouTube's figure for this stream, or for
+    /// the one it took over from.
+    pub fn loudness(&self) -> Option<f32> {
+        self.loudness_db.or_else(|| self.carried.get().copied())
     }
 
     /// Says what the audio is, once.
@@ -356,6 +551,12 @@ impl Shared {
         self.inner.lock().unwrap().blocks.iter().all(Option::is_some)
     }
 
+    /// Whether the final block of the stream is currently present in memory.
+    /// Works for windowed buffers too (where earlier blocks may have been evicted).
+    pub fn has_last_block(&self) -> bool {
+        self.inner.lock().unwrap().blocks.last().is_some_and(Option::is_some)
+    }
+
     /// How much of the song's start is in memory, unbroken: reading that far won't wait
     /// on the download. (Estimated from its bytes, outside HLS.)
     pub fn head_in_memory(&self) -> Duration {
@@ -367,6 +568,30 @@ impl Shared {
             None => block_start(n) as f64 / self.total.max(1) as f64 * self.length_ms() as f64 / 1000.0,
         };
         Duration::from_secs_f64(secs.max(0.0))
+    }
+
+    /// How much of the song from `at` on is in memory, unbroken, as `head_in_memory` has it
+    /// from the start. `at` is where the last reader to read was placed: in a file, that
+    /// says which block it's in.
+    pub fn in_memory_from(&self, at: Duration) -> Duration {
+        let inner = self.inner.lock().unwrap();
+        let first = match &self.segments {
+            Some(starts) => starts.partition_point(|&s| s <= at.as_secs_f64()).saturating_sub(1),
+            None => inner.want,
+        };
+        let n = inner.blocks.iter().skip(first).take_while(|b| b.is_some()).count();
+        let (length, end) = (Duration::from_millis(self.length_ms()), first + n);
+        if n == 0 {
+            return Duration::ZERO;
+        }
+        if end >= inner.blocks.len() {
+            return length.saturating_sub(at);
+        }
+        match &self.segments {
+            Some(starts) => Duration::from_secs_f64((starts[end] - at.as_secs_f64()).max(0.0)),
+            // Less the block it's in, which it may be at the end of.
+            None => length.mul_f64((block_start(end) - block_start(first + 1)) as f64 / self.total.max(1) as f64),
+        }
     }
 
     /// Wait up to `max_wait` for the first `HEAD_BLOCKS` (~320 KB / ~10 s at 256 kbps, or
@@ -404,9 +629,15 @@ impl Shared {
     }
 
     /// Runs `f` when the download fails on HTTP 403s that fresh URLs didn't get past, as
-    /// it fails: before a reader hears of it.
-    pub fn on_refused(&self, f: impl FnOnce() + Send + 'static) {
+    /// it fails: before a reader hears of it. One that `gives_way` tells of any failure,
+    /// and `f` hears whether it was that.
+    pub fn on_refused(&self, f: impl FnOnce(bool) + Send + 'static) {
         *self.on_refused.lock().unwrap() = Some(Box::new(f));
+    }
+
+    /// Runs `f` when the download fails, as it fails: before a reader hears of it.
+    pub fn on_failed(&self, f: impl FnOnce() + Send + 'static) {
+        *self.on_failed.lock().unwrap() = Some(Box::new(f));
     }
 
     /// `on_refused` was told: this download's refusal is on record.
@@ -441,6 +672,9 @@ impl Shared {
     /// Stop downloading (e.g. a prefetch that was superseded).
     pub fn cancel(&self) {
         self.inner.lock().unwrap().cancelled = true;
+        if let Some(live) = &self.live {
+            live.cancel();
+        }
         self.ready.notify_all();
         self.changed.notify_waiters();
     }
@@ -462,6 +696,9 @@ impl Shared {
         }
     }
 
+    /// The next block to fetch. A source's DASH stream gets its first segment alone, with all
+    /// the bandwidth there is, until that has come (`put`): whether it plays from there is
+    /// told by that one (`look`), in the time there is for it, and one in hi-res is large.
     fn claim(&self) -> Claim {
         let mut inner = self.inner.lock().unwrap();
         if inner.cancelled || inner.error.is_some() {
@@ -470,12 +707,16 @@ impl Shared {
         let n = inner.blocks.len();
         let start = inner.want.min(n.saturating_sub(1));
         let mut missing = false;
+        let first_alone = self.fragments.is_some() && !inner.ever[0];
         for i in (start..n).chain(0..start) {
             if inner.blocks[i].is_some() || inner.in_flight[i] {
                 continue;
             }
             missing = true;
-            if i < inner.limit && inner.in_window(i) {
+            if first_alone && i > 0 {
+                continue;
+            }
+            if (i < inner.limit || inner.peeked.contains(&i)) && inner.in_window(i) {
                 inner.in_flight[i] = true;
                 return Claim::Block(i);
             }
@@ -484,8 +725,32 @@ impl Shared {
         if missing || (inner.windowed && inner.readers > 0) { Claim::Wait } else { Claim::Done }
     }
 
+    /// Segment `idx` of a source's DASH stream, of `size` bytes, is about to be put here. What
+    /// they come to is only known as they come: past `SOURCE_MAX` in all is an error, as a
+    /// file that large is, and once they'd be more than is kept whole of a file (as many as
+    /// there are, of the largest so far), only those near a reader are kept.
+    fn take_in(&self, idx: usize, size: usize) -> anyhow::Result<()> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.ever[idx] {
+            inner.came += size as u64;
+        }
+        anyhow::ensure!(inner.came <= SOURCE_MAX, "the source's audio is too large (over {} MB)", SOURCE_MAX / (1024 * 1024));
+        inner.largest = inner.largest.max(size as u64);
+        let fit = (WINDOWED_FROM / inner.largest.max(1)) as usize;
+        if inner.blocks.len() > fit {
+            inner.windowed = true;
+            inner.ahead = (fit * 5 / 6).clamp(2, AHEAD);
+            inner.behind = (fit / 6).clamp(1, BEHIND);
+        }
+        Ok(())
+    }
+
     fn put(&self, idx: usize, data: Bytes) {
         let mut inner = self.inner.lock().unwrap();
+        if idx == 0 && self.fragments.is_some() && !inner.ever[0] {
+            // The workers that waited for it (`claim`) see to the others now.
+            self.changed.notify_waiters();
+        }
         inner.blocks[idx] = Some(data);
         inner.in_flight[idx] = false;
         if !std::mem::replace(&mut inner.ever[idx], true) {
@@ -495,7 +760,9 @@ impl Shared {
             }
         }
         if inner.windowed && !inner.wants.is_empty() {
-            for i in 0..inner.blocks.len() {
+            // The first stays: a seek's new decoder opens on it, and shouldn't have to fetch it
+            // again. (Not a source's DASH: its segments can be large.)
+            for i in usize::from(self.fragments.is_none())..inner.blocks.len() {
                 if inner.blocks[i].is_some() && !inner.in_window(i) {
                     inner.blocks[i] = None;
                 }
@@ -515,9 +782,14 @@ impl Shared {
         // Told first, and any other worker's failure waits for it: the song may be reopened
         // as soon as its reader hears.
         let mut hook = self.on_refused.lock().unwrap();
-        if for_good && let Some(tell) = hook.take() {
-            tell();
+        if (for_good || self.gives_way.load(std::sync::atomic::Ordering::Acquire)) && let Some(tell) = hook.take() {
+            tell(for_good);
             self.refusal_told.store(true, std::sync::atomic::Ordering::Release);
+        }
+        drop(hook);
+        let mut hook = self.on_failed.lock().unwrap();
+        if let Some(tell) = hook.take() {
+            tell();
         }
         drop(hook);
         FAIL_FROM.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
@@ -542,6 +814,13 @@ impl Shared {
         self.put(idx, data);
     }
 
+    /// `data`, the whole file, in the blocks it comes in, for other modules' tests.
+    #[cfg(test)]
+    pub fn split_for_test(&self, data: &[u8]) -> Vec<Bytes> {
+        let n = self.inner.lock().unwrap().blocks.len();
+        (0..n).map(|i| Bytes::copy_from_slice(&data[block_start(i) as usize..(block_start(i + 1) as usize).min(data.len())])).collect()
+    }
+
     /// `fail`, for other modules' tests.
     #[cfg(test)]
     pub fn fail_for_test(&self, err: &str, refused: bool, for_good: bool) {
@@ -553,46 +832,107 @@ impl Shared {
     }
 }
 
+struct SlotState {
+    media: Media,
+    version: u32,
+    consecutive_refreshes: u32,
+    total_refreshes: u32,
+    fallback_version: Option<u32>,
+}
+
 /// The current URLs plus how many times they have been replaced.
 struct UrlSlot {
-    url: tokio::sync::Mutex<(Media, u32)>,
+    url: tokio::sync::Mutex<SlotState>,
     refresh: Option<Refresh>,
     /// Segments the buffer has: fresh ones must be the same.
     segments: Option<usize>,
+    /// How many consecutive no-progress refreshes are allowed.
+    most: u32,
 }
 
 impl UrlSlot {
-    /// Replace the URL if `seen` is still current; returns false when out of refreshes.
-    async fn renew(&self, seen: u32) -> bool {
+    /// Reset consecutive refresh count once a request on `version` makes forward progress.
+    async fn note_progress(&self, version: u32) {
         let mut slot = self.url.lock().await;
-        if slot.1 != seen {
+        if slot.version == version && slot.consecutive_refreshes > 0 {
+            slot.consecutive_refreshes = 0;
+        }
+    }
+
+    /// Replace the URL if `seen` is still current; returns false when out of refreshes.
+    async fn renew(&self, seen: u32, shared: &Shared) -> bool {
+        let mut slot = self.url.lock().await;
+        if slot.version != seen {
             return true; // another worker already refreshed it
         }
         let Some(refresh) = self.refresh.as_ref() else { return false };
-        if slot.1 >= MAX_REFRESHES {
-            log::warn!("stream URL still refused after {MAX_REFRESHES} refreshes");
+        if slot.consecutive_refreshes >= self.most || slot.total_refreshes >= MAX_TOTAL_REFRESHES {
+            log::warn!(
+                "stream URL still refused after {} consecutive / {} total refresh(es)",
+                slot.consecutive_refreshes,
+                slot.total_refreshes
+            );
             return false;
         }
-        match refresh().await {
+        let mut attempt = 0;
+        let fresh = loop {
+            match refresh().await {
+                Ok(media) => break media,
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    let mismatch = msg.contains("the stream changed format")
+                        || msg.contains("the stream changed size")
+                        || msg.contains("the stream changed segment boundaries");
+                    if attempt == 0 && !mismatch {
+                        attempt += 1;
+                        log::warn!("stream URL refresh failed ({msg}); retrying once in 500 ms");
+                        tokio::select! {
+                            _ = shared.stopped() => return false,
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        }
+                        continue;
+                    }
+                    log::warn!("stream URL refresh failed: {msg}");
+                    return false;
+                }
+            }
+        };
+        match fresh {
             // The buffer is laid out for the stream it started with.
-            Ok(Media::Segments(urls) | Media::TransportStream(urls)) if Some(urls.len()) != self.segments => {
+            Media::Segments(urls) | Media::TransportStream(urls) | Media::Fragments { urls, .. } if Some(urls.len()) != self.segments => {
                 log::warn!("stream URL refresh: {} segments for a buffer of {:?}", urls.len(), self.segments);
                 false
             }
-            Ok(media) if std::mem::discriminant(&media) != std::mem::discriminant(&slot.0) => {
+            media if std::mem::discriminant(&media) != std::mem::discriminant(&slot.media) => {
                 log::warn!("stream URL refresh: the media type changed");
                 false
             }
-            Ok(media) => {
-                log::info!("stream URL refreshed after 403");
-                *slot = (media, slot.1 + 1);
+            media => {
+                log::info!("stream URL refreshed after 403 (total {})", slot.total_refreshes + 1);
+                slot.media = media;
+                slot.version += 1;
+                slot.consecutive_refreshes += 1;
+                slot.total_refreshes += 1;
+                slot.fallback_version = None;
                 true
             }
-            Err(e) => {
-                log::warn!("stream URL refresh failed: {e:#}");
-                false
-            }
         }
+    }
+
+    /// Try the URL's second googlevideo host once per URL version when a 403 arrives.
+    async fn fall_back_on_forbidden(&self, tried_host: &str, version: u32) -> bool {
+        let mut slot = self.url.lock().await;
+        if slot.version != version {
+            return true; // another worker already refreshed it
+        }
+        if slot.fallback_version == Some(version) {
+            return false;
+        }
+        let switched = Self::switch_host(&mut slot.media, tried_host, "stream host refused (HTTP 403), trying the other one YouTube named");
+        if switched {
+            slot.fallback_version = Some(version);
+        }
+        switched
     }
 
     /// Moves a stream that `tried_host` couldn't be reached on, or that sent nothing from
@@ -601,17 +941,29 @@ impl UrlSlot {
     /// worker's doing; false when there's none left to try.
     async fn fall_back(&self, tried_host: &str) -> bool {
         let mut slot = self.url.lock().await;
-        let urls: &mut [String] = match &mut slot.0 {
+        let urls: &mut [String] = match &mut slot.media {
             Media::File(url) => std::slice::from_mut(url),
             Media::Segments(urls) | Media::TransportStream(urls) => urls,
-            Media::Feed(_) | Media::Source { .. } => return false,
+            Media::Feed(_) | Media::Source { .. } | Media::Fragments { .. } | Media::LiveHls(_) => return false,
         };
         if !urls.iter().any(|u| host_of(u) == Some(tried_host)) {
             return true;
         }
+        Self::switch_host(&mut slot.media, tried_host, "stream host unreachable or not answering, trying the other one YouTube named")
+    }
+
+    fn switch_host(media: &mut Media, tried_host: &str, reason: &str) -> bool {
+        let urls: &mut [String] = match media {
+            Media::File(url) => std::slice::from_mut(url),
+            Media::Segments(urls) | Media::TransportStream(urls) => urls,
+            Media::Feed(_) | Media::Source { .. } | Media::Fragments { .. } | Media::LiveHls(_) => return false,
+        };
+        if !urls.iter().any(|u| host_of(u) == Some(tried_host)) {
+            return false;
+        }
         // All of them or none: segments on two hosts would be two streams to keep track of.
         let Some(next) = urls.iter().map(|u| second_host(u)).collect::<Option<Vec<String>>>() else { return false };
-        log::warn!("stream host unreachable or not answering, trying the other one YouTube named");
+        log::warn!("{reason}");
         urls.clone_from_slice(&next);
         true
     }
@@ -692,8 +1044,19 @@ pub async fn download_source(url: String, local: bool, shared: Arc<Shared>, refr
     run(None, Media::Source { url, local }, String::new(), shared, refresh, None).await;
 }
 
-/// `http`: the client the stream's URLs were resolved with (none for `Media::Source`).
+/// `download_source`, for the segments of a DASH stream.
+pub async fn download_fragments(urls: Vec<String>, local: bool, shared: Arc<Shared>, refresh: Option<Refresh>) {
+    run(None, Media::Fragments { urls, local }, String::new(), shared, refresh, None).await;
+}
+
+/// `http`: the client the stream's URLs were resolved with (none for a source's audio).
 async fn run(http: Option<reqwest::Client>, media: Media, ua: String, shared: Arc<Shared>, refresh: Option<Refresh>, ahead: Option<Ahead>) {
+    if let Media::LiveHls(live_hls) = media {
+        if let (Some(http), Some(live)) = (http, shared.live.clone()) {
+            run_live_hls(http, *live_hls, ua, shared, live, refresh).await;
+        }
+        return;
+    }
     let segments = shared.segments.as_ref().map(|s| s.len());
     let transport_stream = matches!(&media, Media::TransportStream(_));
     // YouTube sometimes ends a Safari playlist with an empty segment shorter
@@ -702,9 +1065,22 @@ async fn run(http: Option<reqwest::Client>, media: Media, ua: String, shared: Ar
         .is_some_and(|&start| (shared.duration_ms as f64 - start * 1000.0) < 10.0);
     // A source's file that stops for good is one the song isn't opened from again for a
     // while (`on_refused`), whatever stopped it: YouTube has the song too.
-    let own = matches!(&media, Media::Source { .. });
+    let own = matches!(&media, Media::Source { .. } | Media::Fragments { .. });
     let retries = if own { SOURCE_RETRIES } else { RETRIES };
-    let slot = Arc::new(UrlSlot { url: tokio::sync::Mutex::new((media, 0)), refresh, segments });
+    let gives_way = shared.gives_way.load(std::sync::atomic::Ordering::Acquire);
+    let most = if gives_way { 1 } else { MAX_REFRESHES };
+    let slot = Arc::new(UrlSlot {
+        url: tokio::sync::Mutex::new(SlotState {
+            media,
+            version: 0,
+            consecutive_refreshes: 0,
+            total_refreshes: 0,
+            fallback_version: None,
+        }),
+        refresh,
+        segments,
+        most,
+    });
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..WORKERS {
         let (http, ua, shared, slot, ahead) = (http.clone(), ua.clone(), shared.clone(), slot.clone(), ahead.clone());
@@ -733,17 +1109,21 @@ async fn run(http: Option<reqwest::Client>, media: Media, ua: String, shared: Ar
                 loop {
                     let (url, range, version, local) = {
                         let slot = slot.url.lock().await;
-                        match &slot.0 {
-                            Media::File(url) => (format!("{url}&range={a}-{b}"), Range::Param(a, b), slot.1, None),
-                            Media::Feed(url) => (url.clone(), Range::Header(a, b), slot.1, None),
-                            Media::Source { url, local } => (url.clone(), Range::Header(a, b), slot.1, Some(*local)),
-                            Media::Segments(urls) | Media::TransportStream(urls) => (urls[idx].clone(), Range::Whole, slot.1, None),
+                        match &slot.media {
+                            Media::File(url) => (format!("{url}&range={a}-{b}"), Range::Param(a, b), slot.version, None),
+                            Media::Feed(url) => (url.clone(), Range::Header(a, b), slot.version, None),
+                            Media::Source { url, local } => (url.clone(), Range::Header(a, b), slot.version, Some(*local)),
+                            Media::Segments(urls) | Media::TransportStream(urls) => (urls[idx].clone(), Range::Whole, slot.version, None),
+                            Media::LiveHls(_) => unreachable!("live HLS uses run_live_hls"),
+                            Media::Fragments { urls, local } => (urls[idx].clone(), Range::Whole, slot.version, Some(*local)),
                         }
                     };
                     let res = if idx >= FAIL_FROM.load(std::sync::atomic::Ordering::Relaxed) {
                         Err(anyhow::anyhow!("simulated network failure"))
                     } else if segments.is_none() && idx >= REFUSE_FROM.load(std::sync::atomic::Ordering::Relaxed) {
                         Err(anyhow::Error::new(SimulatedRefusal))
+                    } else if let (Some(local), Some(track)) = (local, &shared.fragments) {
+                        fetch_fragment(&url, local, idx, track, &shared).await
                     } else if let Some(local) = local {
                         fetch_source(&url, local, a, b, shared.total).await
                     } else {
@@ -761,17 +1141,21 @@ async fn run(http: Option<reqwest::Client>, media: Media, ua: String, shared: Ar
                     };
                     match res {
                         Ok(data) => {
+                            slot.note_progress(version).await;
                             shared.put(idx, data);
                             break;
                         }
-                        Err(e) if is_forbidden(&e) && slot.renew(version).await => {}
+                        Err(e) if is_forbidden(&e) && slot.fall_back_on_forbidden(host_of(&url).unwrap_or_default(), version).await => {}
+                        Err(e) if is_forbidden(&e) && slot.renew(version, &shared).await => {}
                         // A host that can't be reached (one blocked by name) or that sends
                         // nothing (a broken ISP cache) won't do better on a retry: its URL's
                         // second host, at once.
                         Err(e) if unresponsive(&e) && slot.fall_back(host_of(&url).unwrap_or_default()).await => {
                             log::warn!("{what}: {e:#}");
                         }
-                        Err(e) if attempt < retries && !is_forbidden(&e) => {
+                        // Told no, one that gives way soon does. A lost connection is waited
+                        // out as ever: the source behind it needs that too.
+                        Err(e) if attempt < if gives_way && answered(&e) { SOURCE_RETRIES } else { retries } && !is_forbidden(&e) => {
                             attempt += 1;
                             log::warn!("{what}: {e:#} (retry {attempt})");
                             tokio::time::sleep(Duration::from_millis(400 * (attempt * attempt) as u64)).await;
@@ -779,9 +1163,12 @@ async fn run(http: Option<reqwest::Client>, media: Media, ua: String, shared: Ar
                         Err(e) => {
                             // How many fresh URLs were tried tells a URL that keeps being
                             // refused (the player's URLs, the address) from a one-off.
-                            let refreshed = slot.url.lock().await.1;
+                            let (consecutive, total) = {
+                                let state = slot.url.lock().await;
+                                (state.consecutive_refreshes, state.total_refreshes)
+                            };
                             let refused = is_forbidden(&e);
-                            let tail = if refused { format!(" after {refreshed} URL refresh(es)") } else { String::new() };
+                            let tail = if refused { format!(" after {total} URL refresh(es)") } else { String::new() };
                             // One of the user's sources whose server wasn't reached is left out
                             // altogether for a while (`Shared::unreached`), said before the
                             // failure is.
@@ -790,7 +1177,8 @@ async fn run(http: Option<reqwest::Client>, media: Media, ua: String, shared: Ar
                             }
                             // Only a source whose every fresh URL was refused too goes on record:
                             // a refresh that failed or came back different says nothing of it.
-                            shared.fail(format!("{what}: {e:#}{tail}"), refused, own || (refused && refreshed >= MAX_REFRESHES));
+                            let exhausted = consecutive >= most || total >= MAX_TOTAL_REFRESHES;
+                            shared.fail(format!("{what}: {e:#}{tail}"), refused, own || (refused && exhausted));
                             return;
                         }
                     }
@@ -819,7 +1207,216 @@ async fn run(http: Option<reqwest::Client>, media: Media, ua: String, shared: Ar
     shared.done.send_replace(true);
 }
 
-fn is_forbidden(e: &anyhow::Error) -> bool {
+/// Polls a live HLS media playlist and pushes newly appearing segments into `live`.
+async fn run_live_hls(
+    mut http: reqwest::Client,
+    live_hls: LiveHls,
+    ua: String,
+    shared: Arc<Shared>,
+    live: Arc<LiveBuffer>,
+    refresh: Option<Refresh>,
+) {
+    let LiveHls { mut media_url, media_sequence, mut target_duration_s, initial_segments, mut transport_stream } = live_hls;
+    let fetch_seg = |client: reqwest::Client, url: String, ua: String, ts: bool| async move {
+        let data = fetch(&client, &url, &ua, Range::Whole).await?;
+        if ts { crate::hls::unpack_audio(&data) } else { Ok(data) }
+    };
+    let mut next_seq = media_sequence;
+    for url in initial_segments {
+        let res = tokio::select! {
+            _ = shared.stopped() => break,
+            r = fetch_seg(http.clone(), url, ua.clone(), transport_stream) => r,
+        };
+        match res {
+            Ok(data) => {
+                live.push(data);
+                next_seq += 1;
+            }
+            // Asked for again below.
+            Err(e) => {
+                log::warn!("live HLS segment {next_seq} failed ({e:#}); retrying on next poll");
+                break;
+            }
+        }
+    }
+    let mut consecutive_playlist_failures = 0u32;
+    let mut consecutive_seg_failures = 0u32;
+    let mut listed_new = std::time::Instant::now();
+    'poll: loop {
+        let poll = Duration::from_secs_f64((target_duration_s * 0.5).clamp(1.5, 5.0));
+        tokio::select! {
+            _ = shared.stopped() => {
+                live.cancel();
+                break;
+            }
+            _ = tokio::time::sleep(poll) => {}
+        }
+        // Paused: it goes on from here, or from the oldest the playlist still has by then.
+        if live.full() {
+            listed_new = std::time::Instant::now();
+            continue;
+        }
+        let text = tokio::select! {
+            _ = shared.stopped() => {
+                live.cancel();
+                break;
+            }
+            r = async {
+                http.get(&media_url)
+                    .header("User-Agent", &ua)
+                    .timeout(Duration::from_secs(8))
+                    .send()
+                    .await
+                    .and_then(reqwest::Response::error_for_status)
+                    .map_err(reqwest::Error::without_url)?
+                    .text()
+                    .await
+                    .map_err(reqwest::Error::without_url)
+            } => r,
+        };
+        let playlist = text.map_err(anyhow::Error::from).and_then(|text| {
+            let playlist = crate::innertube::hls_playlist(&text);
+            let len = playlist.segments.len() as u64;
+            next_seq = resumes_at(next_seq, playlist.media_sequence, len);
+            if playlist.ended || (len > 0 && playlist.media_sequence + len > next_seq) {
+                listed_new = std::time::Instant::now();
+            }
+            anyhow::ensure!(listed_new.elapsed() < LIVE_QUIET, "nothing new for {} s", listed_new.elapsed().as_secs());
+            Ok(playlist)
+        });
+        let playlist = match playlist {
+            Ok(p) => {
+                consecutive_playlist_failures = 0;
+                p
+            }
+            Err(e) => {
+                consecutive_playlist_failures += 1;
+                // Only what comes after a refresh says whether it helped.
+                if (2..4).contains(&consecutive_playlist_failures)
+                    && let Some(refresher) = &refresh
+                {
+                    let refreshed = tokio::select! {
+                        _ = shared.stopped() => {
+                            live.cancel();
+                            break 'poll;
+                        }
+                        r = refresher() => r,
+                    };
+                    match refreshed {
+                        Ok(Media::LiveHls(fresh)) => {
+                            media_url = fresh.media_url;
+                            target_duration_s = fresh.target_duration_s;
+                            transport_stream = fresh.transport_stream;
+                            http = crate::proxy::http();
+                            continue;
+                        }
+                        // It's a recording by now: the broadcast is over.
+                        Ok(_) => {
+                            live.finish();
+                            break;
+                        }
+                        Err(_) => {}
+                    }
+                }
+                if consecutive_playlist_failures >= 4 {
+                    let msg = format!("live HLS playlist failed: {e:#}");
+                    // The reader last: it asks `shared` why as soon as it hears.
+                    shared.fail(msg.clone(), false, false);
+                    live.fail(msg);
+                    break;
+                }
+                continue;
+            }
+        };
+        target_duration_s = playlist.target_duration_s;
+        let mut caught_up = true;
+        for (i, (_, url)) in playlist.segments.into_iter().enumerate() {
+            let seq = playlist.media_sequence + i as u64;
+            if seq < next_seq {
+                continue;
+            }
+            if live.full() {
+                caught_up = false;
+                break;
+            }
+            let res = tokio::select! {
+                _ = shared.stopped() => {
+                    live.cancel();
+                    shared.done.send_replace(true);
+                    return;
+                }
+                r = fetch_seg(http.clone(), url.clone(), ua.clone(), transport_stream) => r,
+            };
+            match res {
+                Ok(data) => {
+                    consecutive_seg_failures = 0;
+                    live.push(data);
+                    next_seq = seq + 1;
+                }
+                Err(e) => {
+                    caught_up = false;
+                    consecutive_seg_failures += 1;
+                    log::warn!("live HLS segment {seq} failed ({e:#}); retrying on next poll");
+                    if (is_forbidden(&e) || (3..6).contains(&consecutive_seg_failures))
+                        && consecutive_seg_failures < 6
+                        && let Some(refresher) = &refresh
+                    {
+                        let refreshed = tokio::select! {
+                            _ = shared.stopped() => {
+                                live.cancel();
+                                break 'poll;
+                            }
+                            r = refresher() => r,
+                        };
+                        match refreshed {
+                            Ok(Media::LiveHls(fresh)) => {
+                                media_url = fresh.media_url;
+                                target_duration_s = fresh.target_duration_s;
+                                transport_stream = fresh.transport_stream;
+                                http = crate::proxy::http();
+                                break;
+                            }
+                            // It's a recording by now: the broadcast is over.
+                            Ok(_) => {
+                                live.finish();
+                                break 'poll;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    if consecutive_seg_failures >= 6 {
+                        let msg = format!("live HLS segment failed: {e:#}");
+                        shared.fail(msg.clone(), false, false);
+                        live.fail(msg);
+                        break 'poll;
+                    }
+                    break;
+                }
+            }
+        }
+        if playlist.ended && caught_up {
+            live.finish();
+            break;
+        }
+    }
+    shared.done.send_replace(true);
+}
+
+/// The segment to go on from, `next` so far, where a live playlist now lists `len` from
+/// `first`. A broadcast that restarts counts from the beginning again: its last few then.
+fn resumes_at(next: u64, first: u64, len: u64) -> u64 {
+    let end = first + len;
+    // One that's only a little behind is an older copy of the same playlist, and one
+    // without any says nothing.
+    if len > 0 && end + MAX_LIVE_SEGMENTS as u64 <= next { end - len.min(3) } else { next }
+}
+
+/// A server's answer (a 404, a 503), rather than none.
+fn answered(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>().is_some_and(|e| e.status().is_some())
+}
+
+pub(crate) fn is_forbidden(e: &anyhow::Error) -> bool {
     e.is::<SimulatedRefusal>()
         || e.is::<RanOut>()
         || e.downcast_ref::<reqwest::Error>()
@@ -949,6 +1546,78 @@ async fn fetch_source(url: &str, local: bool, a: u64, b: u64, total: u64) -> any
     Ok(buf.freeze())
 }
 
+/// All of what one of the user's sources points at at `url`, asked for as `fetch_source`
+/// asks, where `most` bytes is all it may be whatever its server says of it; and where it
+/// was after redirects.
+async fn fetch_whole(url: &str, local: bool, most: usize) -> anyhow::Result<(reqwest::Url, Bytes)> {
+    let stalled = || anyhow::Error::new(Stalled(SOURCE_STALL));
+    let mut resp = tokio::time::timeout(SOURCE_STALL, crate::sources::get(url, local, reqwest::header::HeaderMap::new())).await.map_err(|_| stalled())??;
+    let status = resp.status();
+    if ran_out(status) {
+        return Err(RanOut(status).into());
+    }
+    if status != reqwest::StatusCode::OK {
+        return Err(NotNow(format!("the source's file wasn't served (HTTP {})", status.as_u16())).into());
+    }
+    let too_large = || anyhow::anyhow!("the source sent more than a part of a song can be");
+    let said = resp.content_length().unwrap_or(0);
+    anyhow::ensure!(said <= most as u64, too_large());
+    let mut buf = bytes::BytesMut::with_capacity(said as usize);
+    while let Some(chunk) = tokio::time::timeout(SOURCE_STALL, resp.chunk()).await.map_err(|_| stalled())?.map_err(reqwest::Error::without_url)? {
+        anyhow::ensure!(buf.len() + chunk.len() <= most, too_large());
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((resp.url().clone(), buf.freeze()))
+}
+
+/// Segment `idx` of a source's DASH stream, seen to be the track's FLAC: a page that says
+/// why it isn't there is an error here, not a hole in the song.
+async fn fetch_fragment(url: &str, local: bool, idx: usize, track: &crate::dash::Track, shared: &Shared) -> anyhow::Result<Bytes> {
+    let (_, data) = fetch_whole(url, local, FRAGMENT_MAX).await?;
+    let fragment = track.fragment(&data)?;
+    if idx == 0 {
+        track.begins(&fragment);
+    }
+    shared.take_in(idx, data.len())?;
+    Ok(data)
+}
+
+/// A DASH stream one of the user's sources pointed at, before any of it is played.
+pub struct Dash {
+    /// Each segment's address, and its start (s).
+    pub urls: Vec<String>,
+    pub starts: Vec<f64>,
+    /// The init segment as it came, and what it says.
+    init: Bytes,
+    pub track: Arc<crate::dash::Track>,
+    pub length: Duration,
+}
+
+impl Dash {
+    /// Whether this is the same audio as `other`, cut up the same: what's in the buffer from
+    /// the one goes with what's fetched from the other.
+    pub fn same(&self, other: &Dash) -> bool {
+        self.starts == other.starts && self.length == other.length && self.init == other.init
+    }
+}
+
+/// `probe_source`, for a DASH manifest: what it lists (`dash::parse`), with the init segment
+/// fetched. The manifest, that and every segment are asked for through `sources::get`, and
+/// where they may be is seen to here already, so one that leads where it may not is refused
+/// before any of it plays.
+pub async fn probe_dash(url: &str, local: bool) -> anyhow::Result<Dash> {
+    // One that ran out already is no more the file's own doing than any other error.
+    let served = |e: anyhow::Error| if e.is::<RanOut>() { NotNow(format!("the source's file wasn't served ({e})")).into() } else { e };
+    let (at, xml) = fetch_whole(url, local, crate::sources::BODY_CAP).await.map_err(served)?;
+    let xml = std::str::from_utf8(&xml).map_err(|_| anyhow::anyhow!("its manifest can't be read"))?;
+    let manifest = crate::dash::parse(xml, &at, &|url| crate::sources::may_fetch(url, local))?;
+    let (_, init) = fetch_whole(manifest.init.as_str(), local, INIT_MAX).await.map_err(served)?;
+    let track = crate::dash::Track::new(&init)?;
+    let length = manifest.length(&track)?;
+    let (starts, urls) = manifest.segments.into_iter().unzip();
+    Ok(Dash { urls, starts, init, track: Arc::new(track), length })
+}
+
 /// Why a file of one of the user's sources couldn't be had just now, though it may be
 /// another time: as against a file that's no use whenever it's asked for (it isn't
 /// audio, isn't the song, isn't served in ranges).
@@ -999,6 +1668,11 @@ pub fn retry_after(e: &anyhow::Error) -> Option<Duration> {
     e.downcast_ref::<ComeBack>()?.after
 }
 
+/// How long an answer asks to be left alone for (`Retry-After`), if it says.
+pub fn asked_for(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers.get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| retry_after_of(v, std::time::SystemTime::now()))
+}
+
 /// What a `Retry-After` header asks for at the time `now`: a number of seconds, or a
 /// date (as HTTP writes one: "Wed, 21 Oct 2015 07:28:00 GMT") to wait until. `None`
 /// for anything else.
@@ -1012,6 +1686,10 @@ fn retry_after_of(value: &str, now: std::time::SystemTime) -> Option<Duration> {
     let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].iter().position(|m| *m == month)? as i64 + 1;
     let mut clock = time.split(':').map(|n| n.parse::<i64>().ok());
     let (h, m, s) = (clock.next()??, clock.next()??, clock.next()??);
+    // A server may write any number there: one no date has isn't reckoned with.
+    if !(1..=31).contains(&day) || !(1970..=9999).contains(&year) || [h, m, s].iter().any(|n| !(0..=60).contains(n)) {
+        return None;
+    }
     // Days since 1970, counting years from March so a leap day is a year's last.
     let (y, m3) = if month <= 2 { (year - 1, month + 9) } else { (year, month - 3) };
     let days = y.div_euclid(400) * 146_097 + (y.rem_euclid(400) * 365 + y.rem_euclid(400) / 4 - y.rem_euclid(400) / 100) + (153 * m3 + 2) / 5 + day - 1 - 719_468;
@@ -1107,6 +1785,10 @@ pub struct StreamReader {
     block: usize,
     /// Only looking the file over (`looking`).
     looking: bool,
+    /// Fetches just the blocks it reads (`peeking`).
+    peeking: bool,
+    /// Reads only what's in memory, and leaves the download be (`decoder_in_memory`).
+    in_memory: bool,
 }
 
 impl StreamReader {
@@ -1121,9 +1803,32 @@ impl StreamReader {
         Self::open(shared, true)
     }
 
-    fn open(shared: Arc<Shared>, looking: bool) -> Self {
+    /// A looking reader that doesn't lift the prefetch's limit: of what lies past it, the
+    /// workers fetch only the blocks this reads (`warm_at`), and nothing after them.
+    fn peeking(shared: Arc<Shared>) -> Self {
+        let id = Self::next_id();
+        {
+            let mut inner = shared.inner.lock().unwrap();
+            inner.readers += 1;
+            inner.wants.push((id, 0));
+        }
+        Self { shared, pos: 0, id, block: 0, looking: true, peeking: true, in_memory: false }
+    }
+
+    /// A reader that reads what's in memory and nothing more: a block that isn't is an
+    /// error, not a wait. It isn't one of the stream's readers, so where it reads says
+    /// nothing to the download.
+    fn in_memory(shared: Arc<Shared>) -> Self {
+        Self { shared, pos: 0, id: Self::next_id(), block: 0, looking: true, peeking: false, in_memory: true }
+    }
+
+    fn next_id() -> u64 {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn open(shared: Arc<Shared>, looking: bool) -> Self {
+        let id = Self::next_id();
         {
             let mut inner = shared.inner.lock().unwrap();
             inner.readers += 1;
@@ -1132,20 +1837,24 @@ impl StreamReader {
             inner.wants.push((id, 0));
         }
         shared.changed.notify_waiters();
-        Self { shared, pos: 0, id, block: 0, looking }
+        Self { shared, pos: 0, id, block: 0, looking, peeking: false, in_memory: false }
     }
 }
 
 impl Drop for StreamReader {
     fn drop(&mut self) {
+        if self.in_memory {
+            return;
+        }
         let mut inner = self.shared.inner.lock().unwrap();
         inner.readers -= 1;
         inner.wants.retain(|&(id, _)| id != self.id);
         if inner.readers == 0 {
-            if !self.looking {
-                // Stops the workers once their current request finishes.
+            // Played, the last reader to leave stops the workers once their current request
+            // finishes, whichever it is: a peek that outlasted playback too.
+            if !self.looking || inner.played {
                 inner.cancelled = true;
-            } else if !inner.played {
+            } else {
                 inner.limit = inner.head;
             }
         }
@@ -1154,9 +1863,18 @@ impl Drop for StreamReader {
 }
 
 impl StreamReader {
+    /// Stops the download as one that fails for good does, for audio that came and is no use
+    /// (`Shared::fail`): whoever plays it hears of it the same way.
+    pub fn give_up(&self, why: &str) {
+        self.shared.fail(why.into(), false, true);
+    }
+
     /// Block `idx`, once it's here; an error if the download failed or stopped first.
     pub fn block_at(&mut self, idx: usize) -> io::Result<Bytes> {
         let mut inner = self.shared.inner.lock().unwrap();
+        if self.in_memory {
+            return inner.blocks.get(idx).cloned().flatten().ok_or_else(|| io::Error::other("not in memory"));
+        }
         inner.want = idx;
         if idx != self.block {
             self.block = idx;
@@ -1166,6 +1884,13 @@ impl StreamReader {
             if inner.windowed {
                 self.shared.changed.notify_waiters();
             }
+        }
+        if self.peeking && idx >= inner.limit && inner.blocks[idx].is_none() && !inner.peeked.contains(&idx) {
+            if inner.peeked.len() >= PEEK_BLOCKS {
+                return Err(io::Error::other("peeked past its budget"));
+            }
+            inner.peeked.push(idx);
+            self.shared.changed.notify_waiters();
         }
         loop {
             if let Some(b) = &inner.blocks[idx] {
@@ -1220,6 +1945,43 @@ pub fn decoder(shared: Arc<Shared>, seekable: bool) -> anyhow::Result<TrackDecod
     decoder_over(StreamReader::new(shared), seekable)
 }
 
+/// What reading a stretch of a stream from memory alone (`decoder_in_memory`) takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InMemory {
+    /// What's there of it, as it is.
+    Now,
+    /// All of it: an MP4 (AAC) is read whole before it can be sought in, as its decoder
+    /// goes over every fragment of it first.
+    Whole,
+    /// It can't be: an MP4 too long to be kept whole (`WINDOWED_FROM`).
+    Never,
+}
+
+impl Shared {
+    /// See `InMemory`.
+    pub fn in_memory_reads(&self) -> InMemory {
+        if self.opus || self.feed || self.segments.is_some() || self.is_complete() {
+            return InMemory::Now;
+        }
+        let inner = self.inner.lock().unwrap();
+        // (Without its start, nothing can be read of it anyway.)
+        let Some(head) = inner.blocks.first().cloned().flatten() else { return InMemory::Now };
+        // As `decoder_over` reads it: what isn't MP3, FLAC, WAV nor Ogg is read as an MP4.
+        let mp4 = !crate::mp3::is_mp3(&head) && !head.starts_with(b"OggS") && !matches!(container(&head), Some(Container::Flac | Container::Wav));
+        match (mp4, inner.windowed) {
+            (false, _) => InMemory::Now,
+            (true, false) => InMemory::Whole,
+            (true, true) => InMemory::Never,
+        }
+    }
+}
+
+/// A seekable decoder over what of `shared` is in memory, for a look at a stretch of it
+/// that's there: it never waits on the download, nor moves it (`StreamReader::in_memory`).
+pub fn decoder_in_memory(shared: Arc<Shared>) -> anyhow::Result<TrackDecoder> {
+    decoder_over(StreamReader::in_memory(shared), true)
+}
+
 /// What a file is, by its first bytes: for a file of one of the user's sources, which
 /// could be any of these whatever the source called it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1263,8 +2025,14 @@ fn index_follows_audio(head: &[u8]) -> bool {
 
 fn decoder_over(mut reader: StreamReader, seekable: bool) -> anyhow::Result<TrackDecoder> {
     let shared = reader.shared.clone();
+    if let Some(live) = shared.live.clone() {
+        return Ok(TrackDecoder::Hls(Box::new(crate::hls::HlsSource::new_live(reader, live)?)));
+    }
     if let Some(starts) = shared.segments.clone() {
         let duration_ms = shared.duration_ms;
+        if let Some(track) = shared.fragments.clone() {
+            return Ok(TrackDecoder::Dash(Box::new(crate::dash::FlacSource::new(reader, track, starts, Duration::from_millis(duration_ms), seekable)?)));
+        }
         return Ok(TrackDecoder::Hls(Box::new(crate::hls::HlsSource::new(reader, starts, duration_ms)?)));
     }
     let size = shared.total;
@@ -1359,6 +2127,19 @@ impl symphonia::core::io::MediaSource for Seekable {
     }
 }
 
+/// Fetches the part of a prefetched stream that playing it from `at` reads first, by
+/// seeking there just as playback will, through a reader that fetches only what it reads
+/// (`StreamReader::peeking`). Only for Opus and what comes in segments, whose seek needs nothing else: an
+/// MP4's seekable decoder would read every fragment's header, nearly the whole file.
+pub fn warm_at(shared: &Arc<Shared>, at: Duration) -> anyhow::Result<()> {
+    if !shared.opus && shared.segments.is_none() {
+        return Ok(());
+    }
+    // The seek reads up to the packet it lands on: what playing from there reads first.
+    let mut d = decoder_over(StreamReader::peeking(shared.clone()), true)?;
+    rodio::Source::try_seek(&mut d, at).map_err(|e| anyhow::anyhow!("seek: {e}"))
+}
+
 /// Looks over a file one of the user's sources pointed at, before it's taken for the
 /// song: that it's audio, read by what's in it and not by what the source called it;
 /// what it says of itself; and that it decodes, opened just as playback opens it. Waits
@@ -1366,6 +2147,9 @@ impl symphonia::core::io::MediaSource for Seekable {
 /// wherever it is), and leaves the download as it was (`StreamReader::looking`).
 pub fn look(shared: &Arc<Shared>) -> anyhow::Result<Looked> {
     use symphonia::core::codecs::CODEC_TYPE_NULL;
+    if let Some(track) = &shared.fragments {
+        return look_fragments(shared, track);
+    }
     let mut reader = StreamReader::looking(shared.clone());
     let head = reader.block_at(0)?;
     not_rf64(&head)?;
@@ -1378,6 +2162,21 @@ pub fn look(shared: &Arc<Shared>) -> anyhow::Result<Looked> {
     let sample_rate = rodio::Source::sample_rate(&d).get();
     anyhow::ensure!(d.by_ref().take(4096).count() > 0, "nothing in it decodes");
     Ok(Looked { codec, bit_depth, sample_rate, duration: duration.or_else(|| rodio::Source::total_duration(&d)) })
+}
+
+/// `look`, for a source's DASH stream: its first segment says all there is to know, and a
+/// prefetch fetches no more for it than it would anyway.
+fn look_fragments(shared: &Arc<Shared>, track: &crate::dash::Track) -> anyhow::Result<Looked> {
+    let duration = Duration::from_millis(shared.duration_ms);
+    // How long the song runs is the manifest's word (the FLAC needn't say): its first segment
+    // at least is held to it, and can't be much shorter than half of what's listed (segments
+    // needn't be cut just where that says). A longer one is no preview, and is let be.
+    let listed = shared.segments.as_ref().and_then(|s| s.get(1)).copied().unwrap_or(duration.as_secs_f64());
+    let first = track.fragment(&StreamReader::peeking(shared.clone()).block_at(0)?)?.samples as f64 / track.rate as f64;
+    anyhow::ensure!(first >= listed / 2.0 - 0.1, "its first segment holds {first:.1} s, not the {listed:.1} s its manifest says");
+    let mut d = decoder_over(StreamReader::peeking(shared.clone()), false)?;
+    anyhow::ensure!(d.by_ref().take(4096).count() > 0, "nothing in it decodes");
+    Ok(Looked { codec: crate::quality::Codec::Flac, bit_depth: Some(track.bits), sample_rate: track.rate, duration: Some(duration).filter(|d| !d.is_zero()) })
 }
 
 /// What a file's audio track says it is (`wav`: in a WAV file), how many bits a sample
@@ -1585,8 +2384,7 @@ async fn fetch_source_to(url: &str, local: bool, to: &Path) -> anyhow::Result<u6
     let mut resp = tokio::time::timeout(SOURCE_STALL, crate::sources::get(url, local, reqwest::header::HeaderMap::new())).await.map_err(|_| stalled())??;
     let status = resp.status();
     if status.as_u16() == 429 || status.is_server_error() {
-        let after = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| retry_after_of(v, std::time::SystemTime::now()));
-        return Err(ComeBack { status: status.as_u16(), after }.into());
+        return Err(ComeBack { status: status.as_u16(), after: asked_for(resp.headers()) }.into());
     }
     if status != reqwest::StatusCode::OK {
         return Err(NotNow(format!("the source's file wasn't served (HTTP {})", status.as_u16())).into());
@@ -1780,6 +2578,8 @@ pub enum TrackDecoder {
     Opus(Box<crate::opus::OpusSource>),
     /// AAC from HLS segments.
     Hls(Box<crate::hls::HlsSource>),
+    /// FLAC from a source's DASH segments.
+    Dash(Box<crate::dash::FlacSource>),
 }
 
 impl Iterator for TrackDecoder {
@@ -1790,6 +2590,7 @@ impl Iterator for TrackDecoder {
             Self::Aac(d) => d.next(),
             Self::Opus(d) => d.next(),
             Self::Hls(d) => d.next(),
+            Self::Dash(d) => d.next(),
         }
     }
 }
@@ -1800,6 +2601,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.current_span_len(),
             Self::Opus(d) => d.current_span_len(),
             Self::Hls(d) => d.current_span_len(),
+            Self::Dash(d) => d.current_span_len(),
         }
     }
     fn channels(&self) -> rodio::ChannelCount {
@@ -1807,6 +2609,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.channels(),
             Self::Opus(d) => d.channels(),
             Self::Hls(d) => d.channels(),
+            Self::Dash(d) => d.channels(),
         }
     }
     fn sample_rate(&self) -> rodio::SampleRate {
@@ -1814,6 +2617,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.sample_rate(),
             Self::Opus(d) => d.sample_rate(),
             Self::Hls(d) => d.sample_rate(),
+            Self::Dash(d) => d.sample_rate(),
         }
     }
     fn total_duration(&self) -> Option<Duration> {
@@ -1821,6 +2625,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.total_duration(),
             Self::Opus(d) => d.total_duration(),
             Self::Hls(d) => d.total_duration(),
+            Self::Dash(d) => d.total_duration(),
         }
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
@@ -1828,6 +2633,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.try_seek(pos),
             Self::Opus(d) => d.try_seek(pos),
             Self::Hls(d) => d.try_seek(pos),
+            Self::Dash(d) => d.try_seek(pos),
         }
     }
 }
@@ -2131,12 +2937,13 @@ mod tests {
         let shared = super::Shared::new(1, 0, None, false, false);
         shared.on_refused({
             let told = told.clone();
-            move || {
+            move |for_good| {
+                assert!(for_good);
                 told.fetch_add(1, Ordering::Relaxed);
             }
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let download = super::download(client.clone(), super::Media::File(url.clone()), String::new(), shared.clone(), Some(refresh));
+        let download = super::download(client.clone(), super::Media::File(url.clone()), String::new(), shared.clone(), Some(refresh.clone()));
         tokio::time::timeout(Duration::from_secs(10), download).await.expect("the refused download didn't stop");
         assert!(shared.refused() && shared.refusal_told());
         assert_eq!(refreshes.load(Ordering::Relaxed), super::MAX_REFRESHES as usize);
@@ -2144,18 +2951,87 @@ mod tests {
 
         // A refresh that fails says nothing of the source: refused, but not on record.
         let failing: super::Refresh = Arc::new(|| Box::pin(async { Err(anyhow::anyhow!("resolver timed out")) }));
-        let shared = super::Shared::new(1, 0, None, false, false);
-        shared.on_refused({
-            let told = told.clone();
-            move || {
-                told.fetch_add(1, Ordering::Relaxed);
+        for gives_way in [false, true] {
+            let shared = super::Shared::new(1, 0, None, false, false);
+            shared.on_refused({
+                let told = told.clone();
+                move |for_good| {
+                    assert!(!for_good);
+                    told.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            // Unless another source is there to take over.
+            if gives_way {
+                shared.gives_way();
             }
+            let download = super::download(client.clone(), super::Media::File(url.clone()), String::new(), shared.clone(), Some(failing.clone()));
+            tokio::time::timeout(Duration::from_secs(10), download).await.expect("the refused download didn't stop");
+            assert!(shared.refused());
+            assert_eq!(shared.refusal_told(), gives_way);
+            assert_eq!(told.load(Ordering::Relaxed), 1 + usize::from(gives_way));
+        }
+
+        // That one is given a single fresh URL, refused too here.
+        let heard = Arc::new(super::Mutex::new(None));
+        let shared = super::Shared::new(1, 0, None, false, false);
+        shared.gives_way();
+        shared.on_refused({
+            let heard = heard.clone();
+            move |for_good| *heard.lock().unwrap() = Some(for_good)
         });
-        let download = super::download(client, super::Media::File(url), String::new(), shared.clone(), Some(failing));
+        refreshes.store(0, Ordering::Relaxed);
+        let download = super::download(client, super::Media::File(url), String::new(), shared.clone(), Some(refresh));
         tokio::time::timeout(Duration::from_secs(10), download).await.expect("the refused download didn't stop");
         server.abort();
-        assert!(shared.refused() && !shared.refusal_told());
-        assert_eq!(told.load(Ordering::Relaxed), 1);
+        assert_eq!((refreshes.load(Ordering::Relaxed), *heard.lock().unwrap()), (1, Some(true)));
+    }
+
+    /// A server's answer other than a 403 is asked for once more, not for half a minute.
+    #[tokio::test]
+    async fn a_stream_that_gives_way_does_so_soon() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/audio?test=1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut chunk = [0; 1024];
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            }
+        });
+        let shared = super::Shared::new(1, 0, None, false, false);
+        shared.gives_way();
+        shared.on_refused(|for_good| assert!(!for_good));
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let download = super::download(client, super::Media::File(url), String::new(), shared.clone(), None);
+        tokio::time::timeout(Duration::from_secs(5), download).await.expect("the download went on trying");
+        server.abort();
+        assert!(shared.refusal_told() && !shared.refused());
+    }
+
+    /// Whatever stops one that gives way (a 404, a server error, the network), it's on
+    /// record; any other's is only its own failure.
+    #[test]
+    fn a_stream_that_gives_way_tells_of_any_failure() {
+        for gives_way in [false, true] {
+            let heard = std::sync::Arc::new(super::Mutex::new(None));
+            let shared = super::Shared::new(1, 0, None, false, false);
+            if gives_way {
+                shared.gives_way();
+            }
+            shared.on_refused({
+                let heard = heard.clone();
+                move |for_good| *heard.lock().unwrap() = Some(for_good)
+            });
+            shared.fail("HTTP 404".into(), false, false);
+            assert_eq!(shared.refusal_told(), gives_way);
+            assert_eq!(*heard.lock().unwrap(), gives_way.then_some(false));
+        }
     }
 
     #[tokio::test]
@@ -2193,9 +3069,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_long_song_keeps_its_start_for_the_next_seeks_decoder() {
+        let shared = super::Shared::segmented((0..200).map(|i| i as f64 * 7.0).collect(), 1_400_000, None, false);
+        let mut reader = super::StreamReader::new(shared.clone());
+        for i in 0..100 {
+            shared.put(i, bytes::Bytes::from_static(b"x"));
+            reader.block_at(i).unwrap();
+        }
+        let held: Vec<usize> = shared.inner.lock().unwrap().blocks.iter().enumerate().filter(|(_, b)| b.is_some()).map(|(i, _)| i).collect();
+        assert_eq!(held[0], 0);
+        assert!(held[1] > 80, "only what's near the reader is kept besides: {held:?}");
+    }
+
     #[tokio::test]
     async fn windowed_download_keeps_workers_until_last_reader_leaves() {
-        let shared = super::Shared::build(1, 1, true, 0, None, false, false, false, None, false);
+        let shared = super::Shared::build(1, 1, true, 0, None, false, false, false, None, None, None, false);
         let reader = super::StreamReader::new(shared.clone());
         shared.put(0, bytes::Bytes::from_static(b"x"));
         // Fetching every block once signals finished, but seeks may need evicted blocks again.
@@ -2355,7 +3244,7 @@ mod tests {
         assert_eq!(super::retry_after_of("Wed, 21 Oct 2015 07:00:00 GMT", now), Some(Duration::ZERO));
         assert_eq!(super::retry_after_of("Thu, 22 Oct 2015 07:28:00 GMT", now), Some(Duration::from_secs(86_400)));
         assert_eq!(super::retry_after_of("Tue, 01 Mar 2016 00:00:00 GMT", UNIX_EPOCH + Duration::from_secs(1_456_704_000)), Some(Duration::from_secs(86_400)));
-        for not in ["", "soon", "-5", "Wed, 21 Okt 2015 07:28:00 GMT", "Wed, 21 Oct 2015"] {
+        for not in ["", "soon", "-5", "99999999999999999999", "Wed, 21 Okt 2015 07:28:00 GMT", "Wed, 21 Oct 2015", "Wed, 21 Oct 9223372036854775807 07:28:00 GMT", "Wed, 9223372036854775807 Oct 2015 07:28:00 GMT", "Wed, 21 Oct 2015 9223372036854775807:28:00 GMT"] {
             assert_eq!(super::retry_after_of(not, now), None, "{not:?}");
         }
         let e = anyhow::Error::new(super::ComeBack { status: 429, after: Some(Duration::from_secs(7)) });
@@ -2460,6 +3349,82 @@ mod tests {
                 // (The fast-forward to the spot counts in 32-bit seconds: a sample out at most.)
                 assert!((got - to as i64).abs() <= 1, "{}: sought {to}, at {got}", r.name);
             }
+        }
+    }
+
+    /// Large segments of a source's DASH stream are kept around the reader alone, as a large
+    /// file's blocks are, by what they come to; small ones all stay. What they add up to has
+    /// an end, as a file's size has.
+    #[test]
+    fn a_dash_streams_segments_are_kept_by_their_size() {
+        let song = crate::dash::made::Made { rate: 8000, channels: 1, bits: 16, block: 500, frames: 50_000, per: 500, total: false, timed: true, seed: 1 };
+        let buffer = |size: usize| {
+            let track = std::sync::Arc::new(crate::dash::Track::new(&song.init()).unwrap());
+            let shared = super::Shared::fragmented(song.starts(), Duration::from_millis(6250), track, false);
+            let mut reader = super::StreamReader::new(shared.clone());
+            for i in 0..100 {
+                shared.take_in(i, size).unwrap();
+                shared.put(i, bytes::Bytes::from_static(b"x"));
+                reader.block_at(i).unwrap();
+            }
+            let held: Vec<usize> = shared.inner.lock().unwrap().blocks.iter().enumerate().filter(|(_, b)| b.is_some()).map(|(i, _)| i).collect();
+            held
+        };
+        assert_eq!(buffer(100_000).len(), 100);
+        // 10 MB each: four fit. (They go when the next one comes.)
+        assert_eq!(buffer(10 * 1024 * 1024), [97, 98, 99]);
+        assert_eq!(buffer(2 * 1024 * 1024), (95..100).collect::<Vec<_>>());
+
+        let track = std::sync::Arc::new(crate::dash::Track::new(&song.init()).unwrap());
+        let shared = super::Shared::fragmented(vec![0.0; 200], Duration::from_secs(200), track, false);
+        for i in 0..128 {
+            shared.take_in(i, super::FRAGMENT_MAX).unwrap();
+            shared.put(i, bytes::Bytes::new());
+            // (Fetched again after a seek back, it's no more audio than it was.)
+            shared.take_in(i, super::FRAGMENT_MAX).unwrap();
+        }
+        assert!(shared.take_in(128, 1).is_err());
+    }
+
+    /// With segments so large that only those around the reader are kept, a song still plays
+    /// to its end, and from anywhere after a seek, back to what was let go of too.
+    #[tokio::test]
+    async fn a_dash_stream_of_large_segments_plays_from_anywhere() {
+        let song = crate::dash::made::Made { rate: 8000, channels: 1, bits: 16, block: 500, frames: 50_000, per: 1000, total: false, timed: true, seed: 3 };
+        let on = crate::dash::made::Server::start(move |target, _| song.answer(&target[1..]));
+        let dash = super::probe_dash(&format!("http://{}/song.mpd", on.addr), true).await.unwrap();
+        let shared = super::Shared::fragmented(dash.starts.clone(), dash.length, dash.track.clone(), false);
+        // As if one of 10 MB had come.
+        shared.inner.lock().unwrap().largest = 10 * 1024 * 1024;
+        tokio::spawn(super::download_fragments(dash.urls, true, shared.clone(), None));
+        tokio::task::spawn_blocking(move || {
+            let mut d = super::decoder(shared.clone(), false).unwrap();
+            assert!(d.by_ref().eq(song.samples(0)));
+            for to in [0, 30_250, 12_000, 49_999] {
+                d.try_seek(Duration::from_secs_f64(to as f64 / 8000.0)).unwrap();
+                assert!(d.by_ref().eq(song.samples(to)), "from {to}");
+                assert!(shared.inner.lock().unwrap().blocks.iter().flatten().count() <= 5);
+            }
+            // Opened anew to seek, as playback does when its output changes.
+            let mut d = super::decoder(shared, true).unwrap();
+            d.try_seek(Duration::from_secs(4)).unwrap();
+            assert!(d.eq(song.samples(32_000)));
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A segment, a manifest or an init segment larger than one can be is given up on as it's
+    /// read, whatever its server says of its size.
+    #[tokio::test]
+    async fn a_dash_streams_parts_have_a_most_they_can_be() {
+        use crate::dash::made::{Answer, Server};
+        let on = Server::start(|target, _| Answer { endless: target == "/endless", ..Answer::ok(vec![b' '; 5000]) });
+        let url = |path: &str| format!("http://{}{path}", on.addr);
+        assert_eq!(super::fetch_whole(&url("/a"), true, 5000).await.unwrap().1.len(), 5000);
+        for path in ["/a", "/endless"] {
+            let e = super::fetch_whole(&url(path), true, 4999).await.unwrap_err();
+            assert!(e.to_string().contains("more than") && !e.to_string().contains("127.0.0.1"), "{e:#}");
         }
     }
 
@@ -2611,6 +3576,422 @@ mod tests {
         assert!(matches!(shared.claim(), super::Claim::Block(i) if i == super::HEAD_BLOCKS));
         drop(reader);
         assert!(shared.cancelled());
+    }
+
+    /// A restored song's prefetch, paused partway in (`warm_at`): a peeking reader gets the
+    /// block it reads past the prefetch's start, and that block only. Nothing more is
+    /// fetched until it plays, and its leaving stops nothing.
+    #[test]
+    fn a_peek_past_a_prefetch_fetches_only_what_it_reads() {
+        use std::io::{Read, Seek, SeekFrom};
+        let n = super::HEAD_BLOCKS + 6;
+        let total = super::FIRST + super::BLOCK * (n as u64 - 1);
+        let shared = super::Shared::new(total, 0, None, false, true);
+        for i in 0..super::HEAD_BLOCKS {
+            let (a, b) = shared.range(i);
+            shared.put(i, bytes::Bytes::from(vec![0; (b - a + 1) as usize]));
+        }
+        assert!(matches!(shared.claim(), super::Claim::Wait));
+        let far = super::HEAD_BLOCKS + 3;
+        let peek = std::thread::spawn({
+            let shared = shared.clone();
+            move || {
+                let mut reader = super::StreamReader::peeking(shared.clone());
+                reader.seek(SeekFrom::Start(shared.range(far).0)).unwrap();
+                let mut byte = [0];
+                reader.read_exact(&mut byte).unwrap();
+                byte[0]
+            }
+        });
+        let claimed = loop {
+            match shared.claim() {
+                super::Claim::Wait => std::thread::yield_now(),
+                c => break c,
+            }
+        };
+        assert!(matches!(claimed, super::Claim::Block(i) if i == far), "fetched another block than the one read");
+        assert!(matches!(shared.claim(), super::Claim::Wait), "fetching more than the block read");
+        let (a, b) = shared.range(far);
+        shared.put(far, bytes::Bytes::from(vec![7; (b - a + 1) as usize]));
+        assert_eq!(peek.join().unwrap(), 7);
+        assert!(!shared.cancelled());
+        assert!(matches!(shared.claim(), super::Claim::Wait), "fetching on after the peek");
+        // Played, the rest comes, on from where it was paused.
+        let _reader = super::StreamReader::new(shared.clone());
+        assert!(matches!(shared.claim(), super::Claim::Block(i) if i == far + 1));
+    }
+
+    /// A peek that reads on and on past a prefetch's start, as a seek in a WebM with no
+    /// index (`Cues`) scans forward: it gives up past its budget, having had only that many
+    /// blocks fetched, and not the rest of the song.
+    #[test]
+    fn a_peek_scanning_forward_stops_at_its_budget() {
+        use std::io::{Read, Seek, SeekFrom};
+        let n = super::HEAD_BLOCKS + super::PEEK_BLOCKS + 10;
+        let total = super::FIRST + super::BLOCK * (n as u64 - 1);
+        let shared = super::Shared::new(total, 0, None, false, true);
+        for i in 0..super::HEAD_BLOCKS {
+            let (a, b) = shared.range(i);
+            shared.put(i, bytes::Bytes::from(vec![0; (b - a + 1) as usize]));
+        }
+        let scan = std::thread::spawn({
+            let shared = shared.clone();
+            move || {
+                let mut reader = super::StreamReader::peeking(shared.clone());
+                reader.seek(SeekFrom::Start(shared.range(super::HEAD_BLOCKS).0)).unwrap();
+                let mut out = Vec::new();
+                reader.read_to_end(&mut out)
+            }
+        });
+        let mut fetched = Vec::new();
+        loop {
+            match shared.claim() {
+                super::Claim::Block(i) => {
+                    let (a, b) = shared.range(i);
+                    shared.put(i, bytes::Bytes::from(vec![1; (b - a + 1) as usize]));
+                    fetched.push(i);
+                }
+                super::Claim::Wait if !scan.is_finished() => std::thread::yield_now(),
+                _ => break,
+            }
+        }
+        assert!(scan.join().unwrap().is_err(), "the scan read the whole song");
+        let budget: Vec<usize> = (super::HEAD_BLOCKS..super::HEAD_BLOCKS + super::PEEK_BLOCKS).collect();
+        assert_eq!(fetched, budget, "fetched past the peek's budget");
+        assert!(matches!(shared.claim(), super::Claim::Wait), "fetching on after the peek gave up");
+        assert!(!shared.cancelled());
+    }
+
+    /// Play opened a prefetch while a peek was still on it, and stopped (a skip) before
+    /// the peek ended: the peek, the last reader to leave, stops the download.
+    #[test]
+    fn a_peek_outlasting_playback_stops_the_download() {
+        let shared = super::Shared::new(super::FIRST + super::BLOCK * 8, 0, None, false, true);
+        let peek = super::StreamReader::peeking(shared.clone());
+        let play = super::StreamReader::new(shared.clone());
+        drop(play);
+        assert!(!shared.cancelled(), "stopped while the peek still reads");
+        drop(peek);
+        assert!(shared.cancelled(), "a peek left last kept the download going");
+    }
+
+    /// An HLS song's prefetch, paused at 0:30, gets the segment 0:30 is in, and only that.
+    #[test]
+    fn warming_an_hls_prefetch_at_its_position_fetches_that_segment() {
+        // An ADTS frame: AAC-LC, 44.1 kHz stereo.
+        let frame = |payload: usize| {
+            let len = payload + 7;
+            let mut f = vec![0xFF, 0xF1, (1 << 6) | (4 << 2), (2 << 6) | ((len >> 11) & 3) as u8, ((len >> 3) & 0xFF) as u8, (((len & 7) << 5) as u8) | 0x1F, 0xFC];
+            f.resize(len, 0x21);
+            f
+        };
+        let segment = bytes::Bytes::from(frame(100).repeat(4));
+        let starts: Vec<f64> = (0..8).map(|k| k as f64 * 7.0).collect();
+        let shared = super::Shared::segmented(starts, 56_000, None, true);
+        for i in 0..super::HEAD_BLOCKS {
+            shared.put(i, segment.clone());
+        }
+        let warm = std::thread::spawn({
+            let shared = shared.clone();
+            move || super::warm_at(&shared, Duration::from_secs(30))
+        });
+        let claimed = loop {
+            match shared.claim() {
+                super::Claim::Wait if !warm.is_finished() => std::thread::yield_now(),
+                c => break c,
+            }
+        };
+        assert!(matches!(claimed, super::Claim::Block(4)), "0:30 is in the segment from 0:28");
+        shared.put(4, segment);
+        warm.join().unwrap().unwrap();
+        assert!(matches!(shared.claim(), super::Claim::Wait), "fetching more than that segment");
+        assert!(!shared.cancelled());
+    }
+
+    /// Nor is anything fetched for a format whose seek would read most of the file.
+    #[test]
+    fn warming_an_mp4_prefetch_fetches_nothing() {
+        let shared = super::Shared::new(super::FIRST + super::BLOCK * 8, 0, None, false, true);
+        super::warm_at(&shared, Duration::from_secs(30)).unwrap();
+        assert!(matches!(shared.claim(), super::Claim::Block(0)));
+        assert!(matches!(shared.claim(), super::Claim::Block(1)));
+        assert!(matches!(shared.claim(), super::Claim::Wait));
+    }
+
+    /// Paused, a live stream stops downloading once a minute of it is here, and goes on from
+    /// there afterwards, skipping nothing.
+    #[tokio::test]
+    async fn a_paused_live_stream_stops_downloading() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const LISTED: usize = 30;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn({
+            let (base, asked) = (base.clone(), asked.clone());
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    let path = String::from_utf8_lossy(&request).split(' ').nth(1).unwrap()[1..].to_owned();
+                    let body = if path == "list" {
+                        let segments: String = (0..LISTED).map(|i| format!("#EXTINF:1.0,\n{base}/{i}\n")).collect();
+                        format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n{segments}#EXT-X-ENDLIST\n")
+                    } else {
+                        asked.fetch_add(1, Ordering::Relaxed);
+                        path
+                    };
+                    let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                }
+            }
+        });
+        let shared = super::Shared::live(None);
+        let live = shared.live.clone().unwrap();
+        let media = super::Media::LiveHls(Box::new(super::LiveHls {
+            media_url: format!("{base}/list"),
+            media_sequence: 0,
+            target_duration_s: 1.0,
+            initial_segments: (0..3).map(|i| format!("{base}/{i}")).collect(),
+            transport_stream: false,
+        }));
+        let download = tokio::spawn(super::download(reqwest::Client::builder().no_proxy().build().unwrap(), media, String::new(), shared, None));
+        tokio::time::sleep(Duration::from_millis(4000)).await;
+        assert_eq!(asked.load(Ordering::Relaxed), super::MAX_LIVE_SEGMENTS, "it downloaded on while paused");
+        let played = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            while let Some(seg) = live.pop().unwrap() {
+                out.push(String::from_utf8_lossy(&seg).into_owned());
+            }
+            out
+        });
+        let played = tokio::time::timeout(Duration::from_secs(15), played).await.expect("it didn't play through").unwrap();
+        assert_eq!(played, (0..LISTED).map(|i| i.to_string()).collect::<Vec<_>>());
+        download.await.unwrap();
+        server.abort();
+    }
+
+    #[test]
+    fn a_live_stream_that_starts_over_is_followed() {
+        // Nothing new, new ones, and ones missed while paused.
+        assert_eq!(super::resumes_at(100, 90, 10), 100);
+        assert_eq!(super::resumes_at(100, 95, 10), 100);
+        assert_eq!(super::resumes_at(100, 400, 10), 100);
+        // An older copy of the playlist, then one counting from the beginning again.
+        assert_eq!(super::resumes_at(100, 85, 10), 100);
+        assert_eq!(super::resumes_at(100, 0, 10), 7);
+        assert_eq!(super::resumes_at(100, 0, 0), 100);
+    }
+
+    /// Plays a broadcast whose playlist keeps answering but stops moving, `refreshed` being
+    /// what looking it up afresh gives: how it went, and how often it was looked up.
+    async fn play_standing_still(refreshed: fn() -> anyhow::Result<super::Media>) -> (std::sync::Arc<super::Shared>, usize) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn({
+            let base = base.clone();
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(socket.read_u8().await.unwrap());
+                    }
+                    let body = format!("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:1.0,\n{base}/0\n");
+                    let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                }
+            }
+        });
+        let shared = super::Shared::live(None);
+        let media = super::Media::LiveHls(Box::new(super::LiveHls {
+            media_url: format!("{base}/list"),
+            media_sequence: 0,
+            target_duration_s: 1.0,
+            initial_segments: vec![format!("{base}/0")],
+            transport_stream: false,
+        }));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let refresh: super::Refresh = Arc::new({
+            let asked = asked.clone();
+            move || {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async move { refreshed() })
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let download = super::download(client, media, String::new(), shared.clone(), Some(refresh));
+        tokio::time::timeout(Duration::from_secs(30), download).await.expect("it waited on");
+        server.abort();
+        (shared, asked.load(Ordering::Relaxed))
+    }
+
+    /// One that stops moving is looked up afresh, and fails if that doesn't help, rather than
+    /// leave the player waiting for good.
+    #[tokio::test]
+    async fn a_live_playlist_that_stands_still_fails() {
+        let (shared, asked) = play_standing_still(|| anyhow::bail!("no other")).await;
+        let live = shared.live.clone().unwrap();
+        assert_eq!(asked, 2);
+        assert!(live.pop().unwrap().is_some(), "what had come still plays");
+        assert!(live.pop().is_err());
+        assert!(shared.error().is_some_and(|e| e.contains("nothing new")));
+    }
+
+    /// Looked up afresh, it's a recording: the broadcast is over, which is no failure.
+    #[tokio::test]
+    async fn a_broadcast_thats_a_recording_by_now_ends() {
+        let (shared, asked) = play_standing_still(|| Ok(super::Media::File(String::new()))).await;
+        let live = shared.live.clone().unwrap();
+        assert_eq!(asked, 1);
+        assert!(live.pop().unwrap().is_some(), "what had come still plays");
+        assert!(live.pop().unwrap().is_none());
+        assert!(shared.error().is_none());
+    }
+
+    /// A restored song's prefetch can wait hours for Play, past its URL's expiry: it asks
+    /// nothing more meanwhile, and once it plays, the rest comes from a fresh URL.
+    #[tokio::test]
+    async fn a_prefetch_held_past_its_url_expiry_plays_from_a_fresh_one() {
+        use std::io::Read;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let total = super::FIRST + super::BLOCK * 3;
+        let data: Arc<Vec<u8>> = Arc::new((0..total).map(|i| (i % 251) as u8).collect());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn({
+            let (data, asked) = (data.clone(), asked.clone());
+            async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let (data, asked) = (data.clone(), asked.clone());
+                    tokio::spawn(async move {
+                        let mut request = Vec::new();
+                        while !request.ends_with(b"\r\n\r\n") {
+                            let mut chunk = [0; 1024];
+                            match socket.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => request.extend_from_slice(&chunk[..n]),
+                            }
+                        }
+                        asked.fetch_add(1, Ordering::Relaxed);
+                        let line = String::from_utf8_lossy(&request).lines().next().unwrap_or_default().to_owned();
+                        // The old URL has expired; the fresh one serves the asked range.
+                        let range = line.split("range=").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|r| r.split_once('-'));
+                        let body = match range.filter(|_| line.contains("/fresh")) {
+                            Some((a, b)) => data[a.parse::<usize>().unwrap()..=b.parse::<usize>().unwrap()].to_vec(),
+                            None => {
+                                let _ = socket.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+                                return;
+                            }
+                        };
+                        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = socket.write_all(head.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                    });
+                }
+            }
+        });
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh: super::Refresh = Arc::new({
+            let (refreshes, fresh) = (refreshes.clone(), format!("{base}/fresh?test=1"));
+            move || {
+                refreshes.fetch_add(1, Ordering::Relaxed);
+                let fresh = fresh.clone();
+                Box::pin(async move { Ok(super::Media::File(fresh)) })
+            }
+        });
+        // Its start, fetched at launch.
+        let shared = super::Shared::new(total, 0, None, false, true);
+        for i in 0..super::HEAD_BLOCKS {
+            let (a, b) = shared.range(i);
+            shared.put(i, bytes::Bytes::copy_from_slice(&data[a as usize..=b as usize]));
+        }
+        let download = tokio::spawn(super::download(
+            reqwest::Client::builder().no_proxy().build().unwrap(),
+            super::Media::File(format!("{base}/old?test=1")), String::new(), shared.clone(), Some(refresh),
+        ));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(asked.load(Ordering::Relaxed), 0, "a held prefetch asked for more");
+        let played = tokio::task::spawn_blocking({
+            let shared = shared.clone();
+            move || {
+                let mut out = Vec::new();
+                super::StreamReader::new(shared).read_to_end(&mut out).map(|_| out)
+            }
+        });
+        let played = tokio::time::timeout(Duration::from_secs(10), played).await.expect("it didn't play through").unwrap().unwrap();
+        server.abort();
+        download.abort();
+        assert!(played == *data, "it played other bytes than the file's");
+        assert!(refreshes.load(Ordering::Relaxed) >= 1);
+    }
+
+    #[tokio::test]
+    async fn progress_resets_consecutive_403_refresh_budget() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let refresh: super::Refresh = Arc::new({
+            let refreshes = refreshes.clone();
+            move || {
+                let n = refreshes.fetch_add(1, Ordering::Relaxed) + 1;
+                Box::pin(async move { Ok(super::Media::File(format!("http://127.0.0.1/v{n}"))) })
+            }
+        });
+        let shared = super::Shared::new(super::FIRST + super::BLOCK, 0, None, false, false);
+        let slot = super::UrlSlot {
+            url: tokio::sync::Mutex::new(super::SlotState {
+                media: super::Media::File("http://127.0.0.1/v0".into()),
+                version: 0,
+                consecutive_refreshes: 0,
+                total_refreshes: 0,
+                fallback_version: None,
+            }),
+            refresh: Some(refresh.clone()),
+            segments: None,
+            most: super::MAX_REFRESHES,
+        };
+        // With progress after each refresh, more than MAX_REFRESHES total refreshes succeed
+        // up to MAX_TOTAL_REFRESHES.
+        for v in 0..super::MAX_TOTAL_REFRESHES {
+            assert!(slot.renew(v, &shared).await, "refresh {v} should succeed after progress");
+            slot.note_progress(v + 1).await;
+        }
+        assert_eq!(refreshes.load(Ordering::Relaxed), super::MAX_TOTAL_REFRESHES as usize);
+        assert!(!slot.renew(super::MAX_TOTAL_REFRESHES, &shared).await, "lifetime cap should stop refreshes");
+
+        // Without progress, consecutive 403 refreshes stop cleanly at MAX_REFRESHES.
+        let slot_no_progress = super::UrlSlot {
+            url: tokio::sync::Mutex::new(super::SlotState {
+                media: super::Media::File("http://127.0.0.1/v0".into()),
+                version: 0,
+                consecutive_refreshes: 0,
+                total_refreshes: 0,
+                fallback_version: None,
+            }),
+            refresh: Some(refresh),
+            segments: None,
+            most: super::MAX_REFRESHES,
+        };
+        for v in 0..super::MAX_REFRESHES {
+            assert!(slot_no_progress.renew(v, &shared).await, "consecutive refresh {v} should succeed");
+        }
+        assert!(!slot_no_progress.renew(super::MAX_REFRESHES, &shared).await, "consecutive cap should stop refreshes");
     }
 
     /// A real podcast's newest episode played the way an RSS episode is: found past its

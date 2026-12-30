@@ -9,7 +9,7 @@ use std::time::Duration;
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2, ViewportBuilder, ViewportCommand, ViewportId, pos2};
 
 use super::widgets::{self, icon_at, named, paint_cover};
-use super::{Action, App, Page, mini, shell};
+use super::{Action, App, LibTab, Page, mini, shell};
 use crate::audio::AudioCmd;
 use crate::model::Track;
 use crate::recognize::{BARS, Phase, Problem};
@@ -62,7 +62,7 @@ pub(super) fn start(app: &mut App) {
     }
     // Canceled and started again before a frame went by: still ours, paused.
     let kept = app.recognizing.paused.take().filter(|p| app.current_id() == Some(p.id.as_str()));
-    let pause = kept.is_none() && app.playing() && !app.jam.active();
+    let pause = kept.is_none() && app.playing() && !app.jam.active() && !app.phone_plays();
     let settling = pause || kept.as_ref().is_some_and(|p| !p.settled);
     app.recognizing = Recognizing { paused: kept, ..Default::default() };
     let skip = if settling { PAUSE_SETTLES } else { Duration::ZERO };
@@ -141,6 +141,11 @@ fn answer(app: &mut App, phase: Phase, now: f64) {
     let ours = app.recognizing.paused.take().is_some() && !app.jam.active();
     let found = match phase {
         Phase::Found(t) => {
+            app.recognized.add((*t).clone());
+            // Picks are by row number, and it goes in above them.
+            if app.selection.page == Some(Page::Library(LibTab::Recognized)) {
+                app.selection.clear();
+            }
             app.actions.push(Action::Go(Page::Search(format!("{} {}", t.title, t.artist_line()))));
             // Explicit ones hidden: it wouldn't play, so ours does.
             Some(t).filter(|t| !(app.hide_explicit && t.explicit))

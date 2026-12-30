@@ -17,14 +17,14 @@ use std::sync::{Mutex, OnceLock};
 use fluent_templates::fluent_bundle::concurrent::FluentBundle;
 use fluent_templates::fluent_bundle::{FluentArgs, FluentResource, FluentValue};
 
-/// Every language's files, as written (see build.rs).
-static FILES: &[(&str, &[&str])] = include!(concat!(env!("OUT_DIR"), "/locales.rs"));
+/// Every language's percent translated, and its files as written (see build.rs).
+static FILES: &[(&str, u32, &[&str])] = include!(concat!(env!("OUT_DIR"), "/locales.rs"));
 
 /// `lang`'s messages, read the first time they're asked for. A run reads only its own
 /// language and English: each language read keeps over a megabyte.
 fn bundle(lang: &str) -> Option<&'static FluentBundle<FluentResource>> {
     static BUNDLES: [OnceLock<FluentBundle<FluentResource>>; FILES.len()] = [const { OnceLock::new() }; FILES.len()];
-    let i = FILES.iter().position(|(l, _)| *l == lang)?;
+    let i = FILES.iter().position(|(l, ..)| *l == lang)?;
     Some(BUNDLES[i].get_or_init(|| {
         let mut bundle = FluentBundle::new_concurrent(vec![lang.parse().unwrap_or_default()]);
         // The marks Fluent puts around a variable keep it in order in right-to-left text,
@@ -42,7 +42,7 @@ fn bundle(lang: &str) -> Option<&'static FluentBundle<FluentResource>> {
                 }.into()
             }).unwrap();
         }
-        for src in FILES[i].1 {
+        for src in FILES[i].2 {
             // A test checks every file reads cleanly; a mistake still keeps the messages around it.
             let resource = FluentResource::try_new((*src).to_owned()).unwrap_or_else(|(resource, _)| resource);
             let _ = bundle.add_resource(resource);
@@ -138,6 +138,26 @@ pub fn rtl() -> bool {
     matches!(primary(), "ar" | "fa" | "he" | "ur" | "ps" | "sd" | "ug" | "ckb" | "dv" | "yi")
 }
 
+/// The app's own `text` in capitals, as this run's language writes them. Not for text that
+/// isn't the app's, such as an artist's name: "Linkin Park" has no dotted capitals in Turkish.
+pub fn upper(text: &str) -> String {
+    upper_in(primary(), text)
+}
+
+fn upper_in(language: &str, text: &str) -> String {
+    // Turkish has two letters: i is İ in capitals, and I is the capital of ı.
+    if language != "tr" {
+        return text.to_uppercase();
+    }
+    // The services' names in it aren't Turkish.
+    for name in ["Spotify", "YouTube Music"] {
+        if let Some((before, after)) = text.split_once(name) {
+            return format!("{}{}{}", upper_in(language, before), name.to_uppercase(), upper_in(language, after));
+        }
+    }
+    text.replace('i', "İ").to_uppercase()
+}
+
 /// `n`, written with a decimal point ("1.5", "1.2M"), with this run's language's decimal
 /// mark: "1,5" in German. Fluent prints numbers with a point whatever the language.
 pub fn decimal(n: &str) -> String {
@@ -188,17 +208,7 @@ fn count_in(locale: &str, n: u64) -> String {
     let units = count_units(locale);
     // The largest unit it reaches; none, and it's written in full.
     let Some(mut at) = units.iter().rposition(|u| n as f64 >= u.0) else {
-        // "12.345" in Italian, "9,999" in Japanese.
-        let digits = n.to_string();
-        let mark = if decimal_in(language, ".") == "," { '.' } else { ',' };
-        let mut s = String::new();
-        for (i, c) in digits.chars().enumerate() {
-            if i > 0 && (digits.len() - i).is_multiple_of(3) {
-                s.push(mark);
-            }
-            s.push(c);
-        }
-        return s;
+        return full_in(language, n);
     };
     let rounded = |at: usize| {
         let v = n as f64 / units[at].0;
@@ -212,6 +222,27 @@ fn count_in(locale: &str, n: u64) -> String {
         s = rounded(at);
     }
     format!("{}{}", decimal_in(language, s.strip_suffix(".0").unwrap_or(&s)), units[at].1)
+}
+
+/// `n` written in full as this run's language does: "2,764", "2.764".
+pub fn grouped(n: u64) -> String {
+    full_in(primary(), n)
+}
+
+/// `n` written in full, its thousands grouped as `language` does: "6,950,622", "6.950.622"
+/// in German.
+fn full_in(language: &str, n: u64) -> String {
+    // "12.345" in Italian, "9,999" in Japanese.
+    let digits = n.to_string();
+    let mark = if decimal_in(language, ".") == "," { '.' } else { ',' };
+    let mut s = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            s.push(mark);
+        }
+        s.push(c);
+    }
+    s
 }
 
 /// This run's language without its region: "de" for "de-DE".
@@ -259,9 +290,14 @@ fn choose(picked: Option<&str>, system: &[String]) -> &'static str {
 /// A language's own name for itself, for the picker. Found by its line in the files, so
 /// listing every language doesn't read them all.
 pub fn name(lang: &str) -> String {
-    let files = FILES.iter().find(|(l, _)| *l == lang).map_or(&[][..], |(_, files)| *files);
+    let files = FILES.iter().find(|(l, ..)| *l == lang).map_or(&[][..], |(.., files)| *files);
     files.iter().flat_map(|src| src.lines()).find_map(|line| line.strip_prefix("language-name ="))
         .map_or_else(|| lookup("en-US", "language-name", None), |name| name.trim().to_owned())
+}
+
+/// How much of the app `lang` has in its own words, in percent; the rest shows in English.
+pub fn translated(lang: &str) -> u32 {
+    FILES.iter().find(|(l, ..)| *l == lang).map_or(0, |(_, percent, _)| *percent)
 }
 
 /// The same name in the lyrics picker and the player's translation tooltip.
@@ -436,6 +472,18 @@ mod tests {
         }
     }
 
+    /// build.rs counts the messages by itself.
+    #[test]
+    fn percent_translated_is_of_the_english_messages() {
+        let english = defined_ids("en-US");
+        assert_eq!(translated("en-US"), 100);
+        for Language { locale, .. } in LANGUAGES {
+            let ids = defined_ids(locale);
+            let have = english.iter().filter(|id| ids.contains(id)).count();
+            assert_eq!(translated(locale) as usize, have * 100 / english.len(), "{locale}");
+        }
+    }
+
     #[test]
     fn the_language_is_the_picked_one_else_the_systems_else_english() {
         let sys = |s: &[&str]| s.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
@@ -469,12 +517,24 @@ mod tests {
             assert_eq!(lookup("pl-PL", "likes-removed", Some(&args)), expected);
         }
 
-        for (days, expected) in [
-            (0, "0 zile"), (1, "1 zi"), (2, "2 zile"), (20, "20 de zile"),
-            (100, "100 de zile"), (101, "101 zile"), (119, "119 zile"), (120, "120 de zile"),
+        for (count, expected) in [
+            (0, "0 piese adăugate"), (1, "1 piesă adăugată"), (2, "2 piese adăugate"), (20, "20 de piese adăugate"),
+            (100, "100 de piese adăugate"), (101, "101 piese adăugate"), (119, "119 piese adăugate"), (120, "120 de piese adăugate"),
         ] {
-            let args = FluentArgs::from_iter([("days", arg(days))]);
-            assert_eq!(lookup("ro-RO", "ui-duration-days", Some(&args)), expected);
+            let args = FluentArgs::from_iter([("count", arg(count))]);
+            assert_eq!(lookup("ro-RO", "sync-added", Some(&args)), expected);
+        }
+    }
+
+    /// What's said once the downloads have moved is right for any count in every language.
+    #[test]
+    fn files_left_behind_are_counted_in_every_language() {
+        for Language { locale, .. } in LANGUAGES {
+            let of = |lang, n: usize| lookup(lang, "status-downloads-moved-but", Some(&FluentArgs::from_iter([("count", arg(n))])));
+            for n in [1, 2, 3, 11, 21, 100] {
+                assert!(*locale == "en-US" || of(locale, n) != of("en-US", n), "{locale} fell back to English for {n}");
+                assert!(n < 3 || of(locale, n).contains(&n.to_string()), "{locale}: {}", of(locale, n));
+            }
         }
     }
 
@@ -490,12 +550,53 @@ mod tests {
     }
 
     #[test]
+    fn indonesian_counts_use_the_other_form() {
+        for (id, expected) in [("status-plays", "1 pemutaran"), ("status-plays", "5 pemutaran"), ("status-subscribers", "1 pengikut"), ("status-subscribers", "5 pengikut")] {
+            let (count, shown) = if expected.starts_with('1') { (1_u64, "1") } else { (5_u64, "5") };
+            let args = FluentArgs::from_iter([("count", arg(count)), ("shown", arg(shown))]);
+            assert_eq!(lookup("id-ID", id, Some(&args)), expected, "{id} for {count}");
+        }
+    }
+
+    #[test]
     fn decimals_take_the_languages_mark() {
         assert_eq!(decimal_in("de", "1.5"), "1,5");
         assert_eq!(decimal_in("fr", "2.4M"), "2,4M");
         assert_eq!(decimal_in("en", "1.5"), "1.5");
         assert_eq!(decimal_in("ja", "1.5"), "1.5");
         assert_eq!(decimal_in("de", "12"), "12");
+    }
+
+    /// Turkish's own i in capitals, but not in the services' names; the rest as ever.
+    #[test]
+    fn capitals_are_the_languages_own() {
+        assert_eq!(upper_in("tr", "Oynatma listesi"), "OYNATMA LİSTESİ");
+        assert_eq!(upper_in("tr", "Şarkı"), "ŞARKI");
+        assert_eq!(upper_in("tr", "Spotify'de · 3"), "SPOTIFY'DE · 3");
+        assert_eq!(upper_in("tr", "YouTube Music'de doğru olanı seçin"), "YOUTUBE MUSIC'DE DOĞRU OLANI SEÇİN");
+        assert_eq!(upper_in("en", "Playlist"), "PLAYLIST");
+        assert_eq!(upper_in("de", "Schließen"), "SCHLIESSEN");
+    }
+
+    /// Recap hands over an hour of the 12-hour clock; these languages write the 24-hour one.
+    #[test]
+    fn hours_are_of_the_24_hour_clock_where_people_write_it() {
+        for lang in ["de-DE", "es-ES", "he-IL", "id-ID", "it-IT", "nl-NL", "pl-PL", "pt-BR", "pt-PT", "ro-RO", "ru-RU", "th-TH", "tr-TR", "uk-UA"] {
+            for (id, h, expected) in [("recap-hour-am", 12, "00:00"), ("recap-hour-am", 9, "09:00"), ("recap-hour-am", 10, "10:00"), ("recap-hour-pm", 12, "12:00"), ("recap-hour-pm", 1, "13:00"), ("recap-hour-pm", 11, "23:00")] {
+                assert_eq!(lookup(lang, id, Some(&FluentArgs::from_iter([("h", arg(h))]))), expected, "{lang}");
+            }
+        }
+    }
+
+    /// French writes the 24-hour clock too, and counts zero in the singular.
+    #[test]
+    fn french_hours_and_zero_are_written_the_french_way() {
+        for (id, h, expected) in [("recap-hour-am", 12, "0\u{a0}h"), ("recap-hour-am", 9, "9\u{a0}h"), ("recap-hour-pm", 12, "12\u{a0}h"), ("recap-hour-pm", 1, "13\u{a0}h"), ("recap-hour-pm", 11, "23\u{a0}h")] {
+            assert_eq!(lookup("fr-FR", id, Some(&FluentArgs::from_iter([("h", arg(h))]))), expected);
+        }
+        for (n, expected) in [(0, "0 jour"), (1, "1 jour"), (2, "2 jours")] {
+            assert_eq!(lookup("fr-FR", "recap-days", Some(&FluentArgs::from_iter([("n", arg(n))]))), expected);
+        }
     }
 
     #[test]
@@ -547,6 +648,27 @@ mod tests {
         // Italian has no short word for thousands: they're written in full.
         assert_eq!(count_in("it-IT", 12_345), "12.345");
         assert_eq!(count_in("it-IT", 1_500_000), "1,5 Mln");
+    }
+
+    #[test]
+    fn full_counts_group_thousands_with_the_languages_mark() {
+        assert_eq!(full_in("en", 0), "0");
+        assert_eq!(full_in("en", 999), "999");
+        assert_eq!(full_in("en", 1_000), "1,000");
+        assert_eq!(full_in("en", 6_950_622), "6,950,622");
+        assert_eq!(full_in("de", 6_950_622), "6.950.622");
+        assert_eq!(full_in("ja", 1_234_567_890), "1,234,567,890");
+    }
+
+    #[test]
+    fn likes_read_as_one_line_with_the_short_count() {
+        let likes = |n: u64| {
+            let args = FluentArgs::from_iter([("shown", arg(count_in("en-US", n)))]);
+            lookup("en-US", "player-likes", Some(&args))
+        };
+        assert_eq!(likes(69_749), "Likes · 69.7K");
+        assert_eq!(likes(6_950_622), "Likes · 7M");
+        assert_eq!(likes(1), "Likes · 1");
     }
 
     #[test]

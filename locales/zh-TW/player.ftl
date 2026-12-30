@@ -6,6 +6,7 @@ player-time-show-left = { $time }。顯示剩餘時間
 player-time-show-length = { $time }。顯示歌曲長度
 # For screen readers, a song marked E: { $title } is its title.
 player-song-explicit = { $title }，兒童不宜內容
+player-live = 直播
 
 # From the interface-wide catalog (#228).
 player-full-screen = 全螢幕
@@ -15,6 +16,11 @@ player-with-shortcut = { $action }（{ $key }）
 player-fit-video = 符合螢幕大小
 player-fill-video = 填滿螢幕
 player-comments = 留言
+player-likes = 喜歡 · { $shown }
+# YouTube's graph of the parts of a song people play again, shown over the progress line.
+player-most-replayed = 最多重播
+# The time tip over the progress line, at that graph's highest part. { $time } is like 0:58.
+player-most-replayed-at = 最多重播 · { $time }
 player-related = 相關內容
 player-loading-related = 正在載入相關內容…
 player-no-related = 這首歌沒有相關內容
@@ -56,10 +62,23 @@ player-volume-level = 音量 { $percent }%
 player-speed-pitch-details = { $name } · { $details }
 player-pitch-semitones = { $pitch } 個半音
 player-reverb-amount = 殘響 { $percent }%
+player-bass-amount = 低音 +{ $percent }%
+# Ready-made sounds in the speed button's card, named as such versions of songs are online.
+player-vibe-slowed = 慢速版
+player-vibe-daycore = Daycore
+player-vibe-nightcore = Nightcore
+player-vibe-sped-up = 加速版
+player-sound-saved = 已為這首歌儲存
+player-remember-song = 為這首歌記住
 player-playing-playlist = 來自播放清單
 player-playing-album = 來自專輯
 player-playing-artist = 來自藝人
 player-playing-podcast = 來自 Podcast
+player-playing-library = 正在從媒體庫播放
+player-playing-search = 正在從搜尋結果播放
+player-playing-radio = 正在從電台播放
+player-playing-from = 播放自
+player-reshuffle = 重新隨機播放
 player-shuffle-on = 隨機播放開啟
 player-shuffle-off = 隨機播放關閉
 player-repeat-off = 關閉重複播放
@@ -80,3 +99,32 @@ player-sleep-timer = 睡眠定時器
 player-sleep-off = 關閉
 player-sleep-minutes = { $minutes } 分鐘
 player-sleep-song-end = 歌曲結束時
+player-search-lyrics = 搜尋歌詞…
+player-reset-lyrics = 回到自動歌詞
+# Sing: turns the singer down so you can sing along
+sing = 跟唱
+sing-tip = 跟著唱：把歌手聲音轉小
+sing-unavailable = Podcast、直播，還有長度不明的曲目不能用跟唱
+sing-intro = 跟唱會把歌手聲音轉小，讓你跟著任何一首歌一起唱。
+sing-download = 只要下載一次，大小 { $size }。
+sing-local = 它在這部電腦上跑：什麼都不會送出去。
+sing-off-idle = 關掉時什麼都不會跑。
+sing-install = 下載
+sing-downloading = 正在下載 { $done } / { $total }
+sing-cancel = 取消
+sing-install-failed = 下載沒完成：{ $error }
+sing-damaged = 跟唱的有些檔案壞了。再下載一次就能修好。
+sing-turn-on = 開啟
+sing-turn-off = 關閉
+sing-reset = 重設
+sing-vocals = 人聲
+sing-preparing = 正在準備人聲…
+sing-full = 完整人聲：現在沒有在處理。
+sing-failed = 跟唱停了：{ $error }
+sing-out-of-step = 人聲跟這首歌對不上，所以照原樣播。
+sing-jam = 只有你聽得到，一起聽裡的其他人聽不到。
+sing-model = 拿掉哪些人聲
+sing-model-all = 全部人聲
+sing-model-lead = 只要主唱
+sing-model-all-desc = 拿掉所有歌聲，和聲也拿掉。
+sing-model-lead-desc = 留下和聲跟合唱。疊錄或分層的主唱可能還會在。

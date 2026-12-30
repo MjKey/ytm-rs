@@ -14,8 +14,8 @@ extra-shortcut-hold = ほかのアプリでのキー入力を妨げないよう�
 extra-shortcut-occupied = すでに「{ $command }」に割り当てられています。
 extra-shortcut-press = 新しいショートカットを押してください。
 extra-shortcut-wait = キー入力待ち
-extra-shortcuts-wayland = Wayland ではバックグラウンドのキー入力を取得できません。デスクトップのメディアキーで ytm-rs を操作してください。
-extra-shortcuts-blocked = OS が ytm-rs のショートカット登録を許可しませんでした。
+extra-shortcuts-wayland = Wayland ではバックグラウンドのキー入力を取得できません。デスクトップのメディアキーで Aeri を操作してください。
+extra-shortcuts-blocked = OS が Aeri のショートカット登録を許可しませんでした。
 extra-unavailable-here = ここでは利用できません
 extra-shortcut-app-conflict = 別のアプリが使用している可能性があります
 extra-reset = リセット
@@ -25,8 +25,8 @@ extra-shortcuts-focused = このウィンドウがアクティブなときのみ
 extra-shortcuts-focused-desc = 別のアプリがアクティブな場合、キー入力はそのアプリに送られます。ウィンドウの表示・非表示を切り替えるショートカットは引き続き使えます。
 themes-installed = インストール済み
 themes-remove = 削除
+themes-update-available = 更新あり
 themes-import = テーマファイルをインポート
-themes-top = コミュニティの人気テーマ
 themes-browse = すべてのテーマを見る
 themes-downloads =
     { $count ->
@@ -37,12 +37,24 @@ themes-by-and-downloads = 作者：{ $name } · { $downloads }
 themes-link-install = このテーマをインストール
 themes-applied = テーマ「{ $name }」を適用しました
 themes-installed-toast = 「{ $name }」をインストールしました
+themes-updated = { $name } は最新です
+themes-updated-several =
+    { $count ->
+        [one] { $count } 件のテーマが最新です
+       *[other] { $count } 件のテーマが最新です
+    }
+themes-update-failed = { $name } を更新できませんでした。{ $reason }
+themes-update-failed-several =
+    { $count ->
+        [one] { $count } 件のテーマを更新できませんでした。{ $reason }
+       *[other] { $count } 件のテーマを更新できませんでした。{ $reason }
+    }
 themes-removed = 「{ $name }」を削除しました
 themes-remove-failed = 「{ $name }」を削除できませんでした
 themes-already-included = 「{ $name }」はすでに含まれています
 themes-failed-unreachable = テーマサイトに接続できませんでした。接続を確認してもう一度お試しください。
 themes-failed-no-site = サイトからのテーマインストールにはまだ対応していません。
 themes-failed-not-found = テーマが見つかりませんでした。削除された可能性があります。
-themes-failed-newer = このテーマを使用するには、より新しいバージョンの ytm-rs が必要です。
+themes-failed-newer = このテーマを使用するには、より新しいバージョンの Aeri が必要です。
 themes-failed-invalid = 有効なテーマファイルではありません。
 themes-failed-save = テーマを保存できませんでした。

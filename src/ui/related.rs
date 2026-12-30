@@ -93,7 +93,7 @@ pub fn panel(app: &mut App, ui: &mut Ui, now: f64) {
                     let title = browse_label(&s.title);
                     match &s.kind {
                         ShelfKind::Songs { tracks, .. } => {
-                            let tracks: Vec<&Track> = tracks.iter().filter(|t| rows.shows(t) && !app.recommendations.hides_track(t)).collect();
+                            let tracks: Vec<&Track> = tracks.iter().filter(|t| rows.shows(t)).collect();
                             if tracks.is_empty() {
                                 continue;
                             }
@@ -109,10 +109,7 @@ pub fn panel(app: &mut App, ui: &mut Ui, now: f64) {
                             ui.add_space(16.0);
                         }
                         ShelfKind::Cards(cards) => {
-                            let cards: Vec<&Card> = cards
-                                .iter()
-                                .filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t)) && !app.recommendations.hides_card(c))
-                                .collect();
+                            let cards: Vec<&Card> = cards.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).collect();
                             if cards.is_empty() {
                                 continue;
                             }
@@ -152,6 +149,8 @@ mod tests {
             strap_thumb: None,
             own: false,
             speed_dial: false,
+            more: None,
+            not_interested: Default::default(),
             kind: ShelfKind::Cards(Vec::new()),
         }
     }

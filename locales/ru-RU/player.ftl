@@ -6,6 +6,7 @@ player-time-show-left = { $time }. Показать оставшееся вре�
 player-time-show-length = { $time }. Показать длительность трека
 # For screen readers, a song marked E: { $title } is its title.
 player-song-explicit = { $title }, Ненормативная лексика
+player-live = ЭФИР
 
 # From the interface-wide catalog (#228).
 player-full-screen = Полноэкранный режим
@@ -15,6 +16,11 @@ player-with-shortcut = { $action } ({ $key })
 player-fit-video = Вписать в экран
 player-fill-video = Заполнить экран
 player-comments = Комментарии
+player-likes = Отметки «Нравится» · { $shown }
+# YouTube's graph of the parts of a song people play again, shown over the progress line.
+player-most-replayed = Чаще всего переслушивают
+# The time tip over the progress line, at that graph's highest part. { $time } is like 0:58.
+player-most-replayed-at = Чаще всего переслушивают · { $time }
 player-related = Похожие
 player-loading-related = Загрузка похожих…
 player-no-related = Нет похожих треков для этой песни
@@ -61,10 +67,22 @@ player-pitch-semitones = { $count ->
    *[other] { $pitch } полутона
 }
 player-reverb-amount = Реверберация { $percent }%
+player-bass-amount = Басы +{ $percent }%
+player-vibe-slowed = Slowed
+player-vibe-daycore = Daycore
+player-vibe-nightcore = Nightcore
+player-vibe-sped-up = Sped up
+player-sound-saved = Сохранено для этого трека
+player-remember-song = Запомнить для этого трека
 player-playing-playlist = Из плейлиста
 player-playing-album = Из альбома
 player-playing-artist = Со страницы исполнителя
 player-playing-podcast = Из подкаста
+player-playing-library = Из медиатеки
+player-playing-search = Из поиска
+player-playing-radio = Играет из радио
+player-playing-from = Играет из
+player-reshuffle = Перемешать снова
 player-shuffle-on = Включить перемешивание
 player-shuffle-off = Выключить перемешивание
 player-repeat-off = Выключить повтор
@@ -85,3 +103,32 @@ player-sleep-timer = Таймер сна
 player-sleep-off = Выкл.
 player-sleep-minutes = { $minutes } мин
 player-sleep-song-end = Конец трека
+player-search-lyrics = Поиск текста…
+player-reset-lyrics = Вернуть автоматический текст
+# Sing: turns the singer down so you can sing along
+sing = Петь
+sing-tip = Подпевайте: приглушите вокал
+sing-unavailable = «Петь» недоступно для подкастов, прямых трансляций и треков без известной длительности
+sing-intro = «Петь» приглушает вокал, чтобы вы могли подпевать любому треку.
+sing-download = Нужна однократная загрузка размером { $size }.
+sing-local = Работает на этом компьютере: ничего никуда не отправляется.
+sing-off-idle = Пока выключено, ничего не запускается.
+sing-install = Скачать
+sing-downloading = Скачивание { $done } из { $total }
+sing-cancel = Отмена
+sing-install-failed = Загрузка не завершилась: { $error }
+sing-damaged = Часть файлов «Петь» повреждена. Скачайте их снова, чтобы восстановить.
+sing-turn-on = Включить
+sing-turn-off = Выключить
+sing-reset = Сбросить
+sing-vocals = Вокал
+sing-preparing = Подготовка вокала…
+sing-full = Полный вокал: ничего не запущено.
+sing-failed = «Петь» остановилось: { $error }
+sing-out-of-step = Вокал не совпал с этим треком, поэтому он играет как есть.
+sing-jam = Это слышите только вы, остальные в сеансе — нет.
+sing-model = Какой вокал
+sing-model-all = Весь вокал
+sing-model-lead = Только основной вокал
+sing-model-all-desc = Убирает все голоса, включая бэк-вокал.
+sing-model-lead-desc = Оставляет бэк-вокал и гармонии. Удвоенный или наложенный основной голос может остаться.

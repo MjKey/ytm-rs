@@ -33,6 +33,12 @@ status-export-repeated-page = YouTube Music sent the same page of this playlist 
 status-deleted = Deleted “{ $title }”
 status-playlist-loading = This playlist is still loading. Try again in a moment.
 status-playlist-reload = YouTube Music didn't say where these songs are in the playlist. Reload it and try again.
+# Songs that had a speed, effects and equalizer of their own, and now play with the usual ones.
+status-song-sound-forgotten =
+    { $count ->
+        [one] Forgot this song's own sound
+       *[other] Forgot { $count } songs' own sound
+    }
 status-queue-changed = The queue changed since, so that can't be undone
 status-video-unavailable = This video can't be shown
 status-upload-deleted = Deleted from your uploads
@@ -40,10 +46,6 @@ status-disliked = Disliked song
 status-dislike-failed = Couldn't dislike song
 status-undisliked = Dislike removed
 status-undislike-failed = Couldn't remove dislike
-status-not-interested = Marked as not interested
-status-not-interested-removed = Restored to recommendations
-status-artist-recs-hidden = Hiding recommendations with { $artist }
-status-artist-recs-shown = Showing recommendations with { $artist }
 status-unlike-failed = Couldn't remove like
 status-explicit-skipped = Skipped an explicit song
 status-no-clean-tracks = Nothing to play that isn't explicit

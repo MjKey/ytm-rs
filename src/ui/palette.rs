@@ -194,14 +194,22 @@ struct Entry {
 /// Settings' categories and sections, by their titles. One named as its category opens
 /// that; any other is looked for with Settings' own search.
 /// As Settings titles them, in this run's language: a search for one finds it there.
-fn sections() -> [(&'static str, SettingsTab); 30] {
+fn sections() -> [(&'static str, SettingsTab); 36] {
     use SettingsTab::*;
-    let mut all = [("", Account); 30];
+    let mut all = [("", General); 36];
     // Each category as itself, then the sections that aren't named as theirs.
     for (slot, tab) in all.iter_mut().zip(SettingsTab::ALL) {
         *slot = (tab.label(), tab);
     }
-    all[18..].copy_from_slice(&[
+    all[SettingsTab::ALL.len()..].copy_from_slice(&[
+        (tr!("settings-section-text"), Appearance),
+        (tr!("settings-section-layout"), Appearance),
+        (tr!("settings-background"), Appearance),
+        (tr!("settings-section-motion"), Appearance),
+        (tr!("settings-app-icon"), Appearance),
+        ("Discord", Connections),
+        (tr!("settings-section-between-songs"), Playback),
+        (tr!("settings-section-translation"), Lyrics),
         (tr!("settings-playback-speed"), Playback),
         (tr!("settings-lyrics-timing"), Lyrics),
         (tr!("settings-lyrics-sources"), Lyrics),
@@ -212,7 +220,7 @@ fn sections() -> [(&'static str, SettingsTab); 30] {
         (tr!("settings-window"), General),
         (crate::tr!("extra-system-shortcuts"), Shortcuts),
         (tr!("settings-network"), Advanced),
-        (tr!("settings-storage"), Advanced),
+        (tr!("settings-storage"), Downloads),
         (tr!("settings-updates"), About),
     ]);
     all
@@ -261,11 +269,12 @@ fn entries(app: &App) -> Vec<Entry> {
     let mut add = |group, cmd, label: &str, detail, glyph| out.push(Entry { cmd, group, label: label.to_owned(), detail, glyph, cover: Vec::new() });
     for (_, page) in START_PAGES {
         // Not the account's Library signed out, nor Podcasts hidden.
-        if start_page(&page, app.logged_in, app.show_podcasts) == page {
+        if start_page(&page, app.logged_in, app.show_podcasts, app.audio_cache) == page {
             let glyph = match page {
                 Page::Home => icon::HOUSE,
                 Page::Explore => icon::COMPASS,
-                Page::Library(LibTab::Downloads) => icon::DOWNLOAD,
+                Page::Library(LibTab::Downloads | LibTab::Cached) => icon::DOWNLOAD,
+                Page::Library(LibTab::Recognized) => icon::HEADPHONES,
                 _ => icon::LIBRARY,
             };
             let label = super::start_page_label(&page);
@@ -273,6 +282,7 @@ fn entries(app: &App) -> Vec<Entry> {
         }
     }
     add(Group::Pages, Command::Go(Page::Jam), crate::tr!("nav-listen-together"), "", icon::USERS);
+    add(Group::Pages, Command::Go(Page::Recap), crate::tr!("nav-recap"), "", icon::CHART);
     add(Group::Pages, Command::Go(Page::Transfer), crate::tr!("transfer-title"), "", icon::UPLOAD);
     add(Group::Pages, Command::Go(Page::Settings), crate::tr!("settings-title"), "", icon::SETTINGS);
     let song = app.current().is_some();
@@ -302,7 +312,7 @@ fn entries(app: &App) -> Vec<Entry> {
         // What's heard, as the player bar's song menu has it: a song version standing in
         // for a music video.
         if let Some(t) = app.playing_track() {
-            let disliked = app.ratings.get(&t.id) == Some(crate::ytm::SongRating::Dislike);
+            let disliked = app.heard_disliked();
             for (a, label, glyph) in song_acts(t, app.logged_in, disliked, SongFile::of(t)) {
                 add(Group::Actions, act(a), label, "", glyph);
             }
@@ -559,6 +569,7 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
     }
     let all = entries(app);
     let protect_unlike = app.heard_liked() && app.rating_settings.confirm_unlike;
+    let playing_id = app.playing_id().unwrap_or_default().to_owned();
     let unlike_target = egui::Id::unique((app.playing_id(), app.generation));
     let p = &mut app.palette;
     let (up, down, enter, esc, enter_started) = std::mem::take(&mut p.keys);
@@ -621,12 +632,16 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
                         group = Some(e.group);
                         heading(ui, e.group.label());
                     }
-                    let unlike = protect_unlike && e.cmd == Command::Act(Act::Like);
+                    let like = e.cmd == Command::Act(Act::Like);
+                    let unlike = protect_unlike && like;
                     if unlike && run == Some(i) {
                         run = None;
                     }
                     let selected = i == p.selected;
-                    let (resp, activate) = row(ui, e, selected, unlike.then_some(unlike_target), selected.then_some(enter_started));
+                    let (resp, activate, hint) = row(ui, e, selected, unlike.then_some(unlike_target), selected.then_some(enter_started));
+                    if like {
+                        super::ratings::likes_tip(&resp, &playing_id, None, hint);
+                    }
                     if i == p.selected {
                         chosen = Some(resp.id);
                         if up || down {
@@ -671,16 +686,17 @@ pub(super) fn show(app: &mut App, ctx: &egui::Context) {
 
 fn heading(ui: &mut Ui, label: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
-    ui.painter().text(pos2(rect.left() + 10.0, rect.bottom() - 7.0), Align2::LEFT_BOTTOM, label.to_uppercase(), theme::semibold(11.0), theme::text_faint());
+    ui.painter().text(pos2(rect.left() + 10.0, rect.bottom() - 7.0), Align2::LEFT_BOTTOM, crate::i18n::upper(label), theme::semibold(11.0), theme::text_faint());
 }
 
-fn row(ui: &mut Ui, e: &Entry, selected: bool, unlike: Option<egui::Id>, enter_pressed: Option<bool>) -> (egui::Response, bool) {
+/// Its response, whether it was picked, and whether "hold to remove" shows over it.
+fn row(ui: &mut Ui, e: &Entry, selected: bool, unlike: Option<egui::Id>, enter_pressed: Option<bool>) -> (egui::Response, bool, bool) {
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     let name = [e.label.as_str(), e.detail, e.group.label()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(", ");
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &name));
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if !ui.is_rect_visible(rect) {
-        return (resp, false);
+        return (resp, false, false);
     }
     let s = theme::anim_bool(ui.ctx(), resp.id.with("s"), selected, 0.1);
     if s > 0.0 {
@@ -710,8 +726,9 @@ fn row(ui: &mut Ui, e: &Entry, selected: bool, unlike: Option<egui::Id>, enter_p
     let g = widgets::galley(ui, &e.label, theme::regular(14.0), theme::text(), rect.right() - 12.0 - detail_w - x);
     let pos = pos2(x, mid - g.size().y / 2.0);
     widgets::galley_tipped(ui, pos, g, theme::text(), &e.label);
+    let hint = gesture.as_ref().is_some_and(|gesture| gesture.hint);
     let activated = gesture.map_or_else(|| resp.clicked(), |gesture| gesture.activate);
-    (resp, activated)
+    (resp, activated, hint)
 }
 
 /// Does what it says, the way its button or key does.
@@ -754,7 +771,7 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
             Act::Queue => app.toggle_queue(),
             Act::Mini => app.actions.push(Action::Mini(!app.mini.target())),
             Act::FullScreen => {
-                app.np_open = true;
+                app.set_np_open(true);
                 app.toggle_fullscreen(ctx);
             }
             Act::Jam if app.jam.active() => jam::leave(app),
@@ -768,7 +785,7 @@ fn run_command(app: &mut App, ctx: &egui::Context, cmd: Command) {
             Act::AddToPlaylist | Act::Dislike | Act::Artist | Act::Album | Act::CopyLink | Act::SongInfo | Act::Download | Act::Radio => {
                 // The song playing now: another may have started since the palette opened.
                 let Some(t) = app.playing_track().cloned() else { return };
-                let disliked = app.ratings.get(&t.id) == Some(crate::ytm::SongRating::Dislike);
+                let disliked = app.heard_disliked();
                 let file = SongFile::of(&t);
                 if let Some(action) = song_action(a, t, app.logged_in, disliked, file) {
                     app.actions.push(action);
@@ -793,7 +810,7 @@ mod tests {
     #[test]
     fn sections_are_in_settings() {
         // A renamed section would else turn into a plain search for its old name.
-        let code = [include_str!("pages.rs"), include_str!("hotkeys.rs"), include_str!("transfer.rs")]
+        let code = [include_str!("pages.rs"), include_str!("hotkeys.rs"), include_str!("transfer.rs"), include_str!("presence.rs")]
             .concat()
             .replace("crate::", "");
         // A section's title, written out or by its message's id.
