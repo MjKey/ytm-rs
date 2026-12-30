@@ -52,7 +52,7 @@ jobs:
             if [ -z "$rel" ]; then
               rel=$(gh api "repos/grapedjuice/aeri/releases/tags/${INPUT_TAG}" 2>/dev/null || true)
             fi
-            if [ -z "$rel" ] || [ "$(echo "$rel" | jq -r '.draft // true')" = "true" ]; then
+            if [ -z "$rel" ] || [ "$(echo "$rel" | jq -r 'if .draft == null then true else .draft end')" = "true" ]; then
               echo "Upstream release '$INPUT_TAG' not found or is a draft." >&2
               exit 1
             fi
