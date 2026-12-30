@@ -307,7 +307,7 @@ jobs:
               echo "Patched fork build of [grapedjuice/aeri ${tag}](https://github.com/grapedjuice/aeri/releases/tag/${tag})."
               echo
               echo "**Fork additions:**"
-              echo "- Local HTTP API on \`http://127.0.0.1:7947\` (\`/status\`, \`/like\`, \`/dislike\`, \`/hide-artist\`, \`/not-interested\`) wired to upstream's native hide/not-interested support."
+              echo "- Local HTTP API on \`http://127.0.0.1:7947\` (\`/status\`, \`/like\`, \`/dislike\`, and unified \`/hide-artist\` with aliases \`/not-recommend-artist\` / \`/not-interested\` that hides the artist(s), marks the track hidden/not-interested, dislikes it when signed in, and skips to next)."
               echo "- HTTP 403 & playback stability patches: progress-aware stream URL refresh + second-host fallback, immediate live HLS 403 refresh, signed-in API 403 retries, WASAPI transient device-reset recovery, delayed backoff stream/play-error recovery, premature-EOF guard, and autoplay radio retry."
               echo "- Self-updating builds pointing to \`MjKey/ytm-rs\` releases (with both \`aeri-*\` and legacy \`ytm-rs-*\` asset names)."
               if [ -n "$upstream_body" ]; then

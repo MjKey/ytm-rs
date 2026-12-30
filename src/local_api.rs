@@ -4,8 +4,7 @@
 //! - `/status` (or `/`) — current track state as JSON
 //! - `/like` — like the currently playing track
 //! - `/dislike` — dislike the currently playing track and skip to next
-//! - `/hide-artist` (or `/not-recommend-artist`) — hide recommendations for the current track's artist(s) and skip to next
-//! - `/not-interested` — mark the currently playing track as "Not interested" and skip to next
+//! - `/hide-artist` (aliases `/not-recommend-artist`, `/not-interested`) — hide the current track's artist(s), hide/mark the track as "Not interested", dislike it (when signed in), and skip to next
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +25,6 @@ pub enum Endpoint {
     Like,
     Dislike,
     HideArtist,
-    NotInterested,
 }
 
 pub struct LocalRequest {
@@ -183,8 +181,7 @@ fn parse_endpoint(raw_target: &str) -> Option<Endpoint> {
         "/" | "/status" => Some(Endpoint::Status),
         "/like" => Some(Endpoint::Like),
         "/dislike" => Some(Endpoint::Dislike),
-        "/hide-artist" | "/not-recommend-artist" => Some(Endpoint::HideArtist),
-        "/not-interested" => Some(Endpoint::NotInterested),
+        "/hide-artist" | "/not-recommend-artist" | "/not-interested" => Some(Endpoint::HideArtist),
         _ => None,
     }
 }
@@ -232,7 +229,7 @@ mod tests {
         assert_eq!(parse_endpoint("/dislike/"), Some(Endpoint::Dislike));
         assert_eq!(parse_endpoint("/hide-artist"), Some(Endpoint::HideArtist));
         assert_eq!(parse_endpoint("/not-recommend-artist"), Some(Endpoint::HideArtist));
-        assert_eq!(parse_endpoint("/not-interested"), Some(Endpoint::NotInterested));
+        assert_eq!(parse_endpoint("/not-interested"), Some(Endpoint::HideArtist));
         assert_eq!(parse_endpoint("/unknown"), None);
     }
 }

@@ -298,12 +298,36 @@ impl App {
                         hidden_artists.push(artist.name.clone());
                     }
                 }
-                if hidden_artists.is_empty() {
-                    self.change_hidden(|h| h.set_song(&track, true));
-                } else {
+                self.change_hidden(|h| h.set_song(&track, true));
+
+                let mut disliked = false;
+                let mut sent_feedback = false;
+                if self.logged_in {
+                    let id = track.id.clone();
+                    self.rating(|r| r == id);
+                    self.ratings.confirm(&id, crate::ytm::SongRating::Dislike);
+                    self.set_liked(std::slice::from_ref(&track), false);
+                    self.backend.request(backend::Req::Dislike { video_id: id, skip_generation: None });
+                    disliked = true;
+
+                    let target = crate::model::Target::Song(track.clone());
+                    let key = crate::ytm::target_key(&target);
+                    let token = self.home.as_ref().and_then(|home| {
+                        home.shelves.iter().find_map(|s| s.not_interested.get(&key).cloned())
+                    });
+                    if let Some(token) = token {
+                        self.apply(super::Action::NotInterested(target, token));
+                        sent_feedback = true;
+                    }
+                }
+
+                if !hidden_artists.is_empty() {
                     let names = hidden_artists.join(", ");
                     self.toast(crate::tr!("status-artist-hidden", name = names.as_str()));
+                } else if !sent_feedback {
+                    self.toast(crate::tr!("status-not-interested"));
                 }
+
                 let skipped = !self.jam.guest();
                 if skipped {
                     self.next();
@@ -311,38 +335,10 @@ impl App {
                 LocalResponse::ok(serde_json::json!({
                     "ok": true,
                     "action": "hide_artist",
+                    "disliked": disliked,
+                    "not_interested": true,
                     "skipped": skipped,
                     "artists": hidden_artists,
-                    "track": track_json(&track),
-                }))
-            }
-            Endpoint::NotInterested => {
-                let Some(track) = self.playing_track().cloned() else {
-                    return LocalResponse::err(404, "no track playing");
-                };
-                self.change_hidden(|h| h.set_song(&track, true));
-                let target = crate::model::Target::Song(track.clone());
-                let key = crate::ytm::target_key(&target);
-                let token = if self.logged_in {
-                    self.home.as_ref().and_then(|home| {
-                        home.shelves.iter().find_map(|s| s.not_interested.get(&key).cloned())
-                    })
-                } else {
-                    None
-                };
-                if let Some(token) = token {
-                    self.apply(super::Action::NotInterested(target, token));
-                } else {
-                    self.toast(crate::tr!("status-not-interested"));
-                }
-                let skipped = !self.jam.guest();
-                if skipped {
-                    self.next();
-                }
-                LocalResponse::ok(serde_json::json!({
-                    "ok": true,
-                    "action": "not_interested",
-                    "skipped": skipped,
                     "track": track_json(&track),
                 }))
             }
