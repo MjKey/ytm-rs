@@ -12,6 +12,15 @@ use crate::theme::{self, icon};
 /// jam's guests (a jump of over 1.5 s) and comes after SponsorBlock's 1.5 s between skips.
 const MIN_LEN: f64 = 2.0;
 
+/// How long a seek takes to show in the position: no second one meanwhile.
+const SEEK_SETTLE: Duration = Duration::from_millis(500);
+
+/// What's left at `now` of a wait of `len` from `since`, if any. By the clock, not egui's:
+/// that one stands still while the window is hidden.
+pub(super) fn wait_left(since: Option<Instant>, len: Duration, now: Instant) -> Option<Duration> {
+    since.map(|t| len.saturating_sub(now.saturating_duration_since(t))).filter(|d| !d.is_zero())
+}
+
 /// A stretch of song `id`: from `start` (its beginning until one is set) to `end`, in
 /// seconds. It loops once it has an end.
 #[derive(Clone, Debug, PartialEq)]
@@ -119,9 +128,10 @@ impl App {
         if self.resume_at.is_some() || self.buffering || !self.playing() {
             return;
         }
-        // A seek takes a moment to show in the position: don't send it twice. By the clock,
-        // not egui's: that one stands still while the window is hidden.
-        if self.loop_sought.is_some_and(|t| t.elapsed() < Duration::from_millis(500)) {
+        // A seek takes a moment to show in the position: don't send it twice, but look again
+        // once it has (nothing else may wake it, hidden).
+        if let Some(left) = wait_left(self.loop_sought, SEEK_SETTLE, Instant::now()) {
+            ctx.request_repaint_after(left);
             return;
         }
         let Some((start, end)) = self.ab_stretch() else { return };
@@ -146,7 +156,7 @@ impl App {
 /// A seek bar's right-click menu: a loop from or to the point clicked on `line`. Not for a
 /// jam's guests, whose playback is the host's.
 pub(super) fn loop_menu(app: &mut App, ui: &Ui, resp: &Response, line: Rect, total: f32, pos: f32) {
-    if total <= 0.0 || app.jam.guest() {
+    if total <= 0.0 || app.jam.guest() || app.phone_plays() {
         return;
     }
     // The point clicked, kept for the song it was clicked on.
@@ -178,10 +188,32 @@ pub(super) fn loop_menu(app: &mut App, ui: &Ui, resp: &Response, line: Rect, tot
 /// end it has. The ticks have a dark edge, to show on a played part filled in `mark` too.
 /// While it loops, the part played before its start (at `pos`) is dimmed: not the loop's.
 pub(super) fn paint_loop(app: &App, ui: &Ui, line: Rect, total: f32, pos: f32, radius: f32, mark: Color32) {
+    paint_loop_within(app, ui, line, total, pos, radius, mark, None);
+}
+
+/// [`paint_loop`] on a line along the edge of a rounded bar, `within` its rect and radius:
+/// what's in its corners is cut to them.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_loop_within(app: &App, ui: &Ui, line: Rect, total: f32, pos: f32, radius: f32, mark: Color32, within: Option<(Rect, f32)>) {
     let Some(l) = app.ab_loop().filter(|_| total > 0.0) else { return };
     let x = |s: f64| line.left() + line.width() * (s as f32 / total).clamp(0.0, 1.0);
+    let cornered = |r: Rect| within.filter(|(bar, corner)| r.left() < bar.left() + corner || r.right() > bar.right() - corner);
+    let stretch = |r: Rect, c: Color32| match cornered(r) {
+        Some((bar, corner)) => super::shell::edge_line(ui.painter(), bar, corner, r, c),
+        None => {
+            ui.painter().rect_filled(r, radius, c);
+        }
+    };
     let tick = |at: f32| {
         let r = Rect::from_center_size(pos2(at, line.center().y), vec2(2.0, line.height() + 8.0));
+        if let Some((bar, corner)) = cornered(r.expand(1.0)) {
+            // In from the very end, where there's no more of the line than of the corner.
+            let least = super::shell::corner_inset(corner, line.height() / 2.0) + 1.0;
+            let r = r.translate(vec2(at.max(bar.left() + least).min(bar.right() - least) - at, 0.0));
+            super::shell::edge_line(ui.painter(), bar, corner, r.expand(1.0), theme::shade(0.35));
+            super::shell::edge_line(ui.painter(), bar, corner, r, theme::with_alpha(mark, 0.9));
+            return;
+        }
         ui.painter().rect_filled(r, 1.0, theme::with_alpha(mark, 0.9));
         ui.painter().rect_stroke(r, 1.0, egui::Stroke::new(1.0, theme::shade(0.35)), egui::StrokeKind::Outside);
     };
@@ -189,10 +221,10 @@ pub(super) fn paint_loop(app: &App, ui: &Ui, line: Rect, total: f32, pos: f32, r
     if let Some((_, end)) = app.ab_stretch() {
         let before = Rect::from_min_max(line.min, pos2(x(l.start).min(x(pos as f64)), line.bottom()));
         if before.width() > 0.0 {
-            ui.painter().rect_filled(before, radius, theme::shade(0.55));
+            stretch(before, theme::shade(0.55));
         }
         let band = Rect::from_min_max(pos2(x(l.start), line.top()), pos2(x(end), line.bottom()));
-        ui.painter().rect_filled(band, radius, theme::with_alpha(mark, 0.35));
+        stretch(band, theme::with_alpha(mark, 0.35));
         tick(x(end));
     }
     tick(x(l.start));
@@ -200,7 +232,20 @@ pub(super) fn paint_loop(app: &App, ui: &Ui, line: Rect, total: f32, pos: f32, r
 
 #[cfg(test)]
 mod tests {
-    use super::AbLoop;
+    use std::time::{Duration, Instant};
+
+    use super::{AbLoop, wait_left};
+
+    #[test]
+    fn a_wait_says_what_is_left_of_it() {
+        let now = Instant::now();
+        let len = Duration::from_millis(500);
+        assert_eq!(wait_left(None, len, now), None, "nothing waited for");
+        assert_eq!(wait_left(Some(now), len, now), Some(len));
+        assert_eq!(wait_left(Some(now - Duration::from_millis(200)), len, now), Some(Duration::from_millis(300)));
+        assert_eq!(wait_left(Some(now - len), len, now), None, "over: no wake asked for");
+        assert_eq!(wait_left(Some(now - Duration::from_secs(5)), len, now), None);
+    }
 
     fn song() -> AbLoop {
         AbLoop { id: "a".into(), start: 0.0, end: None }

@@ -48,6 +48,15 @@ impl Kind {
         }
     }
 
+    /// The rate a speaker of this kind takes the music at.
+    pub fn rate(self) -> rodio::SampleRate {
+        std::num::NonZero::new(match self {
+            Self::AirPlay => airplay::RATE,
+            Self::Chromecast => chromecast::RATE,
+        })
+        .unwrap()
+    }
+
     /// How long after it's sent a speaker of this kind plays the music.
     pub fn latency(self) -> Duration {
         match self {
@@ -188,6 +197,13 @@ pub fn set_allowed(on: bool) {
 pub fn discover() {
     airplay::discover();
     chromecast::discover();
+}
+
+/// Stops looking for speakers, forgetting the ones found, until `discover` again: for
+/// when nothing needs them (the music plays here and the "Play on" menu is closed).
+pub fn stop_looking() {
+    airplay::stop();
+    chromecast::stop();
 }
 
 /// The speakers on the network, by name: each device once, however many ways it's found.

@@ -7,7 +7,7 @@ use egui::{RichText, Ui};
 
 use super::pages::{Rows, browse_label};
 use super::widgets;
-use super::{Action, App};
+use super::App;
 use crate::backend::Req;
 use crate::model::{Card, Shelf, ShelfKind, Target, Track};
 use crate::theme;
@@ -93,24 +93,23 @@ pub fn panel(app: &mut App, ui: &mut Ui, now: f64) {
                     let title = browse_label(&s.title);
                     match &s.kind {
                         ShelfKind::Songs { tracks, .. } => {
-                            let tracks: Vec<&Track> = tracks.iter().filter(|t| rows.shows(t) && !app.recommendations.hides_track(t)).collect();
+                            let tracks: Vec<&Track> = tracks.iter().filter(|t| rows.shows(t)).collect();
                             if tracks.is_empty() {
                                 continue;
                             }
                             widgets::shelf_header(ui, title, s.strapline.as_deref(), None, None);
+                            let dur_w = widgets::list_dur_w(tracks.iter().copied());
                             for t in tracks {
-                                let o = rows.opts(&app.liked, t, None, false);
-                                if widgets::track_row(ui, t, &o, &mut app.actions).clicked() {
+                                let o = widgets::RowOpts { dur_w, ..rows.opts(&app.liked, t, None, false) };
+                                let resp = widgets::track_row(ui, t, &o, &mut app.actions);
+                                if widgets::row_activated(ui, &resp, rows.transfer_pick) {
                                     picked = Some(Track::clone(t));
                                 }
                             }
                             ui.add_space(16.0);
                         }
                         ShelfKind::Cards(cards) => {
-                            let cards: Vec<&Card> = cards
-                                .iter()
-                                .filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t)) && !app.recommendations.hides_card(c))
-                                .collect();
+                            let cards: Vec<&Card> = cards.iter().filter(|c| !matches!(&c.target, Target::Song(t) if !rows.shows(t))).collect();
                             if cards.is_empty() {
                                 continue;
                             }
@@ -132,7 +131,7 @@ pub fn panel(app: &mut App, ui: &mut Ui, now: f64) {
                 ui.add_space(12.0);
             });
             if let Some(t) = picked {
-                app.actions.push(Action::Open(Target::Song(t)));
+                app.actions.push(rows.open_song(t));
             }
         }
     }
@@ -150,6 +149,8 @@ mod tests {
             strap_thumb: None,
             own: false,
             speed_dial: false,
+            more: None,
+            not_interested: Default::default(),
             kind: ShelfKind::Cards(Vec::new()),
         }
     }

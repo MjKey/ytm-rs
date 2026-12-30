@@ -64,6 +64,14 @@ impl SeekWheel {
         }
     }
 
+    /// A region (such as the mini player) where the wheel seeks next frame.
+    pub(super) fn hover_rect(&mut self, ui: &egui::Ui, rect: Rect) {
+        self.drawn.push(rect);
+        if ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| rect.contains(p)) {
+            self.over = Some(self.over.map_or(rect, |r| r.union(rect)));
+        }
+    }
+
     /// A seek to `at` sent from elsewhere (a click or drag on a bar): shown until playback
     /// gets there, as the wheel's, so the line doesn't go back to where it was meanwhile.
     /// Returns whether it's held. The wheel's own seek is already.
@@ -202,7 +210,8 @@ impl SeekWheel {
 }
 
 impl App {
-    fn seek_length(&self) -> f32 {
+    /// The playing song's length in seconds, or its listed one while it loads; 0 if neither.
+    pub(super) fn seek_length(&self) -> f32 {
         let status = &self.audio.status;
         status.duration().map(|d| d.as_secs_f32()).or(self.current().and_then(|t| t.duration).map(|d| d as f32)).unwrap_or(0.0)
     }
@@ -261,12 +270,11 @@ impl App {
 
     /// ← or → pressed (`back`), held if `repeat`: 5 seconds back or on. Nothing playing,
     /// a live stream or a length not known yet has nowhere to go, nor does a queue played
-    /// out (the player has stopped, and drops a seek).
+    /// out whose song isn't waiting at its start (the player has stopped, and drops a seek).
     pub(super) fn seek_by_key(&mut self, ctx: &egui::Context, back: bool, repeat: bool) {
         // A drag on a seek bar has the position, as it does from the wheel.
-        let (down, time) = ctx.input(|i| (i.pointer.any_down(), i.time));
-        let played_out = self.ended && self.resume_at.is_none();
-        if self.current().is_none() || played_out || down || self.jam.guest_without_control() {
+        let time = ctx.input(|i| i.time);
+        if !self.key_can_seek(ctx) {
             return;
         }
         let total = self.seek_length();
@@ -279,6 +287,27 @@ impl App {
             self.apply(Action::Seek(t));
         }
         // The seek goes, or the position shown goes back, from the next frame's `seek_wheel_rest`.
+        ctx.request_repaint();
+    }
+
+    /// Whether a key may seek: a song is on and not played out (one waiting at its start
+    /// can still move its start point), no seek bar is being dragged (it has the position,
+    /// as it does from the wheel), and in a jam, only with the host's say-so.
+    fn key_can_seek(&self, ctx: &egui::Context) -> bool {
+        let down = ctx.input(|i| i.pointer.any_down());
+        let played_out = self.ended && self.resume_at.is_none();
+        !(self.current().is_none() || played_out || down || self.jam.guest_without_control())
+    }
+
+    /// 0 to 9: straight to that tenth of the song, as a click on the seek bar would.
+    pub(super) fn seek_to_tenth(&mut self, ctx: &egui::Context, tenth: u8) {
+        if !self.key_can_seek(ctx) {
+            return;
+        }
+        let Some(t) = super::actions::tenth_of(tenth, self.seek_length()) else { return };
+        // Instead of where the wheel or the arrows were headed.
+        self.seek_wheel_drop();
+        self.apply(Action::Seek(t));
         ctx.request_repaint();
     }
 

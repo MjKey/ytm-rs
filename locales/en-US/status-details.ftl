@@ -10,7 +10,19 @@ status-unliking-progress = Removing likes: { $done } of { $total }…
 status-playlist-created = Playlist created
 status-new-playlist-tracks = Tracks added to new playlist: { $count }
 status-playlist-added = Added to playlist
+status-added-playlists =
+    { $count ->
+        [one] Added to playlist
+       *[other] Added to { $count } playlists
+    }
+status-removed-playlists =
+    { $count ->
+        [one] Removed from playlist
+       *[other] Removed from { $count } playlists
+    }
+status-saved-to = Saved to { $playlist }
 status-playlist-updated = Playlist updated
+status-playlists-updated = Playlists updated
 status-picture-unreadable = Couldn't read that picture. Try a JPEG, PNG or WebP.
 status-playlist-sorted = Playlist sorted
 status-playlist-sort-failed = Couldn't sort the playlist
@@ -19,6 +31,8 @@ status-library-saved = Saved to library
 status-library-removed = Removed from library
 status-speed-dial-pinned = Pinned to Listen again
 status-speed-dial-unpinned = Unpinned from Listen again
+status-not-interested = Removed from Home
+status-artist-hidden = { $name } is hidden. Bring them back in Settings › Content & ratings.
 status-hidden-from-sidebar = Hidden from the sidebar. Show it again from its menu in Library › Playlists.
 status-unsubscribed = Unsubscribed
 status-subscribe-failed = Couldn't subscribe
@@ -38,6 +52,7 @@ status-download-fail-count = { $count } couldn't be downloaded ({ $details })
 status-play-premium = “{ $title }” needs YouTube Music Premium
 status-play-sign-in = Sign in to play “{ $title }”
 status-age-restricted = it's age-restricted
+status-upload-premium = uploaded songs need YouTube Music Premium in this app for now
 status-songs = { $count ->
     [one] { $count } song
    *[other] { $count } songs
@@ -77,3 +92,10 @@ status-settings-from-newer-app = Those settings are from a newer version of the 
 status-settings-file-empty = That settings file has no settings in it. Nothing was changed.
 status-settings-file-unreadable = Couldn't read that file. Nothing was changed.
 status-settings-bad-value = That settings file has a value the app can't use for “{ $setting }”. Nothing was changed.
+# The downloads moved from the folder by the app's old name to the one by its new name, Aeri.
+status-downloads-moved = Your music is now in the Aeri folder
+status-downloads-moved-but = { $count ->
+    [one] 1 file couldn't be moved and is still in the old folder
+   *[other] { $count } files couldn't be moved and are still in the old folder
+}
+status-downloads-not-moved = Your music couldn't be moved. It's still in the old folder.

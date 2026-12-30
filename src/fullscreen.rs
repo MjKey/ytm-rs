@@ -26,6 +26,12 @@ pub fn set(on: bool) -> bool {
     }
 }
 
+/// Whether the window is in this module's full screen mode right now.
+#[cfg(windows)]
+pub fn active() -> bool {
+    imp::active()
+}
+
 /// The work area (the monitor less the taskbar) of the monitor the window is on, in
 /// physical pixels. None where the app can't ask (not Windows, no window handle yet).
 pub fn work_area() -> Option<egui::Rect> {
@@ -43,15 +49,32 @@ pub fn refresh_rate() -> Option<f64> {
     None
 }
 
+#[cfg(target_os = "linux")]
+type LinuxShapeFn = Box<dyn Fn(Option<(i32, i32, i32, i32)>) -> bool + Send + Sync>;
+
+/// Register the Linux input-region hook, from `main`.
+#[cfg(target_os = "linux")]
+pub fn set_linux_shape(apply: impl Fn(Option<(i32, i32, i32, i32)>) -> bool + Send + Sync + 'static) {
+    let _ = LINUX_SHAPE.set(Box::new(apply));
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_SHAPE: std::sync::OnceLock<LinuxShapeFn> = std::sync::OnceLock::new();
+
 /// Clip the window to a rounded rectangle (left, top, right and bottom edges and corner
 /// diameter, in pixels from the window's corner), or back to all of it. Outside the
-/// shape Windows neither draws its frame nor gives the window the mouse; the frame's own
-/// border, shadow and rounding are switched off for as long as there is a shape. Nothing
-/// where windows have no such frame. False when it couldn't be applied yet (no window handle).
+/// shape Windows neither draws its frame nor gives the window the mouse; on Wayland the
+/// input region is clipped so clicks outside pass through while keeping smooth alpha
+/// corners. False when it couldn't be applied yet (no window handle).
 pub fn set_window_shape(shape: Option<(i32, i32, i32, i32, i32)>) -> bool {
     #[cfg(windows)]
     return imp::set_window_shape(shape);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let Some(apply) = LINUX_SHAPE.get() else { return false };
+        apply(shape.map(|(l, t, r, b, _)| (l, t, r, b)))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = shape;
         true
@@ -73,15 +96,6 @@ pub fn window_shaped() -> bool {
     return imp::window_shaped();
     #[cfg(not(windows))]
     true
-}
-
-/// Move the window's corner to `x`, `y` (pixels) now, not after the frame the way eframe
-/// does: with its shape set in the same frame, what's drawn moves with it.
-pub fn move_window(x: i32, y: i32) {
-    #[cfg(windows)]
-    imp::move_window(x, y);
-    #[cfg(not(windows))]
-    let _ = (x, y);
 }
 
 /// How the window starts the system's move (winit's, which also lets go of the button
@@ -121,6 +135,7 @@ pub fn on_a_monitor(rect: egui::Rect) -> bool {
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
@@ -148,6 +163,13 @@ mod imp {
     unsafe impl Send for Saved {}
 
     static SAVED: Mutex<Option<Saved>> = Mutex::new(None);
+    /// Read from the window subclass on the UI thread, including re-entrantly during `set`,
+    /// where locking `SAVED` would deadlock.
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    pub fn active() -> bool {
+        ACTIVE.load(Ordering::Acquire)
+    }
 
     /// The window keeps winit's class without a background brush. With one, Windows
     /// erased the whole window to it at every repaint, over the OpenGL frame the app had
@@ -207,14 +229,6 @@ mod imp {
         let mut r = RECT::default();
         // SAFETY: the app's own window; `r` is ours. Zero is an error: no region.
         unsafe { GetWindowRgnBox(HWND(h as *mut _), &mut r) }.0 != 0
-    }
-
-    pub fn move_window(x: i32, y: i32) {
-        let Some(&h) = WINDOW.get() else { return };
-        // SAFETY: the app's own window.
-        unsafe {
-            let _ = SetWindowPos(HWND(h as *mut _), None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
     }
 
     static DRAG: OnceLock<Box<dyn Fn() -> bool + Send + Sync>> = OnceLock::new();
@@ -291,6 +305,7 @@ mod imp {
                 if IsZoomed(hwnd).as_bool() {
                     let _ = ShowWindow(hwnd, SW_RESTORE);
                 }
+                ACTIVE.store(true, Ordering::Release);
                 SetWindowLongW(hwnd, GWL_STYLE, style & !((WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE).0 as i32));
                 let edges = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE;
                 SetWindowLongW(hwnd, GWL_EXSTYLE, ex_style & !(edges.0 as i32));
@@ -300,6 +315,7 @@ mod imp {
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top + 1, flags);
                 *saved = Some(Saved { style, ex_style, placement });
             } else if let Some(s) = saved.take() {
+                ACTIVE.store(false, Ordering::Release);
                 SetWindowLongW(hwnd, GWL_STYLE, s.style);
                 SetWindowLongW(hwnd, GWL_EXSTYLE, s.ex_style);
                 let _ = SetWindowPlacement(hwnd, &s.placement);
