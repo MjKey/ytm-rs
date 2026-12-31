@@ -33,6 +33,11 @@ use crate::theme::{self, icon};
 pub const SIZE: Vec2 = vec2(400.0, 112.0);
 const MIN_W: f32 = 330.0;
 const MAX_W: f32 = 720.0;
+/// The square mini player when first opened, and its resize limits (1:1 aspect ratio).
+pub const SQUARE_SIZE: Vec2 = vec2(268.0, 268.0);
+const SQUARE_MIN: Vec2 = vec2(216.0, 216.0);
+const SQUARE_MAX: Vec2 = vec2(440.0, 440.0);
+const SQUARE_KEY: &str = "mini_square_window";
 /// Rows of the strip's Up next list in sight; the rest scrolls.
 const UP_NEXT_ROWS: usize = 5;
 const UP_NEXT_ROW: f32 = 40.0;
@@ -462,14 +467,17 @@ impl Place {
 /// The strip's first place: the bottom right of `area` (physical pixels), clear of its
 /// edges, for a window with `frame` (points) around its inside. A point is `scale`
 /// times `zoom` pixels.
-fn corner_place(area: Rect, frame: Vec2, scale: f32, zoom: f32) -> Place {
-    let size = mini_size();
+fn corner_place_for(size: Vec2, area: Rect, frame: Vec2, scale: f32, zoom: f32) -> Place {
     // The pill itself in the corner, not the room around it in its window.
     let pad = pad() * scale * zoom;
     let outer = (size + frame) * scale * zoom - vec2(0.0, 2.0 * pad);
     let p = area.max - outer - Vec2::splat(MARGIN * scale);
     let p = p.max(area.min);
     Place { x: p.x.round(), y: (p.y - pad).round(), w: size.x, h: size.y, scale, zoom }
+}
+
+fn corner_place(area: Rect, frame: Vec2, scale: f32, zoom: f32) -> Place {
+    corner_place_for(mini_size(), area, frame, scale, zoom)
 }
 
 /// A window `size` (points) in the middle of `area` (physical pixels), kept inside it.
@@ -509,6 +517,12 @@ fn clamp_size(p: Place) -> Place {
     // The video's is any height in its limits; the others have one.
     let h = if video_active() { p.h.clamp(VIDEO_MIN.y, VIDEO_MAX.y) } else { mini_size().y };
     Place { w: p.w.clamp(min, max), h, ..p }
+}
+
+/// A remembered square mini-player size, clamped to a 1:1 square within limits.
+fn clamp_square_size(p: Place) -> Place {
+    let side = p.w.clamp(SQUARE_MIN.x, SQUARE_MAX.x);
+    Place { w: side, h: side, ..p }
 }
 
 /// Adjust a saved pill's horizontal origin when `PILL_WINDOW.x` changes across updates:
@@ -607,6 +621,33 @@ pub enum Layout {
     Blank,
 }
 
+/// Which standard mini-player layout to use (when the experimental pill and video PiP are off).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum MiniLayout {
+    #[default]
+    Strip,
+    Square,
+}
+
+impl MiniLayout {
+    pub const ALL: [Self; 2] = [Self::Strip, Self::Square];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strip => "strip",
+            Self::Square => "square",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "strip" => Some(Self::Strip),
+            "square" => Some(Self::Square),
+            _ => None,
+        }
+    }
+}
+
 /// What scrolling over the mini player does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ScrollAction {
@@ -671,6 +712,8 @@ pub struct Mini {
     pub next_line: bool,
     /// In lyrics mode, the card's top bar and player controls hide until it's pointed at.
     pub lyrics_autohide: bool,
+    /// Flat horizontal strip or square album-cover card.
+    pub style: MiniLayout,
     /// What scrolling over the mini player does: adjust volume, seek, or swipe to a corner.
     pub scroll_action: ScrollAction,
     /// The card shows the song's cover art, dimmed, as its background.
@@ -714,6 +757,8 @@ pub struct Mini {
     chrome_at: f64,
     /// The strip's (or the pill's) last place.
     place: Option<Place>,
+    /// The square mini player's last place.
+    square_place: Option<Place>,
     /// Saved pill width from an older build whose `PILL_WINDOW.x` differed, resolved once
     /// `work_area` is known on first open so left-corner pills don't shift off-screen.
     saved_pill_w: Option<f32>,
@@ -806,6 +851,7 @@ impl Mini {
             translation: get("mini_translation").is_some_and(|v| v == "1"),
             next_line: get("mini_next_line").is_some_and(|v| v == "1"),
             lyrics_autohide: get("mini_lyrics_autohide").is_none_or(|v| v == "1"),
+            style: get("mini_layout").and_then(|v| MiniLayout::parse(&v)).unwrap_or_default(),
             scroll_action: get("mini_scroll_action")
                 .and_then(|v| ScrollAction::parse(&v))
                 .unwrap_or_else(|| if get("mini_swipe_to_corner").is_some_and(|v| v == "1") { ScrollAction::Swipe } else { ScrollAction::Volume }),
@@ -828,6 +874,7 @@ impl Mini {
             volume_at: f64::NEG_INFINITY,
             chrome_at: f64::NEG_INFINITY,
             place,
+            square_place: get(SQUARE_KEY).and_then(|v| serde_json::from_str::<Place>(&v).ok()).map(clamp_square_size),
             saved_pill_w,
             video_place: get(VIDEO_KEY).and_then(|v| serde_json::from_str::<Place>(&v).ok()),
             full: None,
@@ -861,17 +908,52 @@ impl Mini {
         self.cover_tex = None;
     }
 
-    /// Picture in picture takes the video's shape: Windows keeps it while an edge is
-    /// dragged, and any other resize gets it once it's over (keeping the side changed),
-    /// as does a video of another shape coming on.
+    pub fn square_now(&self) -> bool {
+        !video_active() && !pill_active() && self.style == MiniLayout::Square
+    }
+
+    pub fn up_next_open(&self) -> bool {
+        self.up_next
+    }
+
+    fn current_mini_size(&self) -> Vec2 {
+        if self.square_now() { SQUARE_SIZE } else { mini_size() }
+    }
+
+    fn current_width_limits(&self) -> (f32, f32) {
+        if self.square_now() { (SQUARE_MIN.x, SQUARE_MAX.x) } else { width_limits() }
+    }
+
+    fn clamp_current_size(&self, p: Place) -> Place {
+        if self.square_now() { clamp_square_size(p) } else { clamp_size(p) }
+    }
+
+    fn current_go_size(&self, target: Place, zoom: f32, mini: bool) -> Vec2 {
+        if mini { self.clamp_current_size(target).size() } else { target.size_at(zoom) }
+    }
+
+    /// Picture in picture takes the video's shape, and the square mini player stays 1:1
+    /// (except while its Up next list is open): Windows keeps it while an edge is dragged,
+    /// and any other resize gets it once it's over (keeping the side changed), as does a
+    /// video of another shape coming on.
     fn keep_shape(&mut self, ctx: &egui::Context, now: f64, still: bool) {
-        let ratio = self.video_shape.filter(|_| still && self.showing() && video_active() && self.switch.is_none());
+        let shape_spec = if still && self.showing() && self.switch.is_none() {
+            if video_active() {
+                self.video_shape.map(|r| (r, VIDEO_MIN, VIDEO_MAX))
+            } else if self.square_now() && !self.up_next {
+                Some((1.0, SQUARE_MIN, SQUARE_MAX))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         #[cfg(windows)]
         {
             let px = ctx.pixels_per_point();
-            *SHAPE.lock().unwrap() = ratio.map(|r| (r, VIDEO_MIN * px, VIDEO_MAX * px));
+            *SHAPE.lock().unwrap() = shape_spec.map(|(r, min, max)| (r, min * px, max * px));
         }
-        let Some(ratio) = ratio else {
+        let Some((ratio, min, max)) = shape_spec else {
             if !self.showing() {
                 self.video_shape = None;
             }
@@ -906,8 +988,8 @@ impl Mini {
             return;
         }
         let by_height = self.shaped.is_some_and(|from| height_led(from, size));
-        let target = in_shape(ratio, size, by_height, VIDEO_MIN, VIDEO_MAX);
-        log::debug!("picture in picture: {size:?} to the video's shape, {target:?}");
+        let target = in_shape(ratio, size, by_height, min, max);
+        log::debug!("mini shape: {size:?} to {ratio:.3}, {target:?}");
         self.asked_from = Some(size);
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(target));
     }
@@ -962,7 +1044,7 @@ impl Mini {
         mini_size().y + if self.up_next && !pill_active() && !video_active() { UP_NEXT_H } else { 0.0 }
     }
 
-    /// Show or hide the strip's Up next list, growing or shrinking the window for it. Near
+    /// Show or hide the Up next list, growing or shrinking the window for it. Near
     /// the work area's bottom (the taskbar), the window moves up as far as the list needs,
     /// and back down as it closes unless it's been moved meanwhile.
     fn set_up_next(&mut self, ctx: &egui::Context, on: bool) {
@@ -981,8 +1063,14 @@ impl Mini {
                 }
             }
         }
-        self.limits(ctx, true);
-        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(ctx.content_rect().width(), self.strip_h())));
+        let width = ctx.content_rect().width();
+        self.limits_for(ctx, true, Some(width));
+        if self.square_now() {
+            let side = if width > 1.0 { width } else { self.square_place.map_or(SQUARE_SIZE.x, |p| p.w) }.clamp(SQUARE_MIN.x, SQUARE_MAX.x);
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(side, side + if on { UP_NEXT_H } else { 0.0 })));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(width, self.strip_h())));
+        }
         if !on
             && let Some((lift, at)) = self.up_next_lift.take()
             && let Some(outer) = outer
@@ -1009,6 +1097,7 @@ impl Mini {
         storage.set_string("mini_translation", if self.translation { "1" } else { "0" }.into());
         storage.set_string("mini_next_line", if self.next_line { "1" } else { "0" }.into());
         storage.set_string("mini_lyrics_autohide", if self.lyrics_autohide { "1" } else { "0" }.into());
+        storage.set_string("mini_layout", self.style.as_str().into());
         storage.set_string("mini_scroll_action", self.scroll_action.as_str().into());
         storage.set_string("mini_cover_bg", if self.cover_bg { "1" } else { "0" }.into());
         storage.set_string("mini_pill_extended", if self.pill_extended { "1" } else { "0" }.into());
@@ -1025,7 +1114,7 @@ impl Mini {
                 p
             }
         });
-        for (key, place) in [(strip_key, &strip), (VIDEO_KEY, &self.video_place)] {
+        for (key, place) in [(strip_key, &strip), (SQUARE_KEY, &self.square_place), (VIDEO_KEY, &self.video_place)] {
             if let Some(p) = place {
                 storage.set_string(key, serde_json::to_string(p).unwrap_or_default());
             }
@@ -1091,12 +1180,20 @@ impl Mini {
 
     /// This mini player's last place.
     fn place(&self) -> Option<Place> {
-        if video_active() { self.video_place } else { self.place }
+        if video_active() {
+            self.video_place
+        } else if self.square_now() {
+            self.square_place
+        } else {
+            self.place
+        }
     }
 
     fn set_place(&mut self, p: Place) {
         if video_active() {
             self.video_place = Some(clamp_size(p));
+        } else if self.square_now() {
+            self.square_place = Some(clamp_square_size(p));
         } else {
             self.place = Some(p);
         }
@@ -1373,9 +1470,16 @@ impl Mini {
         // winit keeps the limits in pixels: again after a move to another scale or a zoom.
         if self.limits_scale.is_some_and(|s| s != ctx.pixels_per_point()) && self.switch.is_none() {
             self.limits(ctx, self.on);
-            // Nor through a zoom: the strip is asked for its own size again.
-            if self.on && !video_active() && !pill_active() && let Some(p) = self.place {
-                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(clamp_size(p).w, self.strip_h())));
+            // Nor through a zoom: the strip/square is asked for its own size again.
+            if self.on && !video_active() && !pill_active() {
+                if self.square_now() {
+                    if let Some(p) = self.square_place {
+                        let side = clamp_square_size(p).w;
+                        ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(side, side + if self.up_next { UP_NEXT_H } else { 0.0 })));
+                    }
+                } else if let Some(p) = self.place {
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(clamp_size(p).w, self.strip_h())));
+                }
             }
         }
         if self.restored_max.is_some() && self.switch.is_none() && ctx.input(|i| i.viewport().maximized == Some(false)) {
@@ -1390,9 +1494,9 @@ impl Mini {
         if self.showing()
             && !minimized
             && !maximized
-            && let Some(p) = Place::current(ctx).filter(|p| p.w >= width_limits().0 - 1.0)
+            && let Some(p) = Place::current(ctx).filter(|p| p.w >= self.current_width_limits().0 - 1.0)
         {
-            let p = self.unlifted(ctx, clamp_size(p));
+            let p = self.unlifted(ctx, self.clamp_current_size(p));
             self.set_place(p);
         }
         // Full screen fills the monitor whatever the zoom: no minimum then.
@@ -1431,7 +1535,7 @@ impl Mini {
             }
             Step::Rescale(target) => (scale.is_some_and(|s| (s - target.scale).abs() < 0.01) || waited > 0.6).then(|| {
                 self.limits(ctx, to_mini);
-                let size = go_size(target, ctx.zoom_factor(), to_mini);
+                let size = self.current_go_size(target, ctx.zoom_factor(), to_mini);
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
                 Step::Settle(Some(size))
             }),
@@ -1591,24 +1695,26 @@ impl Mini {
             let target = match (self.place(), now_place) {
                 // Test runs stay off-screen, where they are; YTM_MINI_W tries other widths.
                 (_, Some(here)) if std::env::var_os("YTM_BACKGROUND").is_some() => {
-                    let w = std::env::var("YTM_MINI_W").ok().and_then(|w| w.parse().ok()).unwrap_or(mini_size().x);
-                    clamp_size(Place { w, h: mini_size().y, ..here })
+                    let cur = self.current_mini_size();
+                    let w = std::env::var("YTM_MINI_W").ok().and_then(|w| w.parse().ok()).unwrap_or(cur.x);
+                    self.clamp_current_size(Place { w, h: cur.y, ..here })
                 }
                 (Some(p), _) if self.visible(p, frame, pad()) => p,
                 (_, here) => {
+                    let cur = self.current_mini_size();
                     let scale = here.map_or(1.0, |h| h.scale);
                     // Not Windows: the bottom right of the full window, where the player bar was.
                     let area = (self.screens.work_area)()
                         .or_else(|| here.map(|h| h.rect_px(frame)))
-                        .unwrap_or(Rect::from_min_size(Pos2::ZERO, SIZE * scale));
-                    corner_place(area, frame, scale, ctx.zoom_factor())
+                        .unwrap_or(Rect::from_min_size(Pos2::ZERO, cur * scale));
+                    corner_place_for(cur, area, frame, scale, ctx.zoom_factor())
                 }
             };
             set_level(ctx, self.pinned);
             self.go(ctx, target, false, true)
         } else {
             if let Some(p) = now_place {
-                let p = self.unlifted(ctx, clamp_size(p));
+                let p = self.unlifted(ctx, self.clamp_current_size(p));
                 self.set_place(p);
             }
             self.up_next_lift = None;
@@ -1661,7 +1767,7 @@ impl Mini {
         let size = if mini && pill_now() && crate::wayland_window() {
             pill_window(self.card)
         } else {
-            go_size(target, zoom, mini)
+            self.current_go_size(target, zoom, mini)
         };
         let scale = ctx.input(|i| i.viewport().native_pixels_per_point);
         #[cfg(target_os = "macos")]
@@ -1694,6 +1800,10 @@ impl Mini {
     /// The window's size limits for a mode. Shrinking sets them first, so the full
     /// window's minimum doesn't hold the strip up.
     fn limits(&mut self, ctx: &egui::Context, mini: bool) {
+        self.limits_for(ctx, mini, None);
+    }
+
+    fn limits_for(&mut self, ctx: &egui::Context, mini: bool, square_w: Option<f32>) {
         if mini && video_active() {
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(VIDEO_MIN));
             ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(VIDEO_MAX));
@@ -1701,6 +1811,20 @@ impl Mini {
             let size = pill_window(self.card);
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
             ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
+        } else if mini && self.square_now() {
+            if self.up_next {
+                let side = square_w
+                    .filter(|&w| w > 1.0)
+                    .or_else(|| self.square_place.map(|p| p.w))
+                    .unwrap_or(SQUARE_SIZE.x)
+                    .clamp(SQUARE_MIN.x, SQUARE_MAX.x);
+                let size = vec2(side, side + UP_NEXT_H);
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
+                ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(size));
+            } else {
+                ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(SQUARE_MIN));
+                ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(SQUARE_MAX));
+            }
         } else if mini {
             let ((min, max), h) = (width_limits(), self.strip_h());
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(min, h)));
@@ -1933,6 +2057,260 @@ pub fn strip(app: &mut App, ui: &mut Ui, now: f64) {
     }
     mini_scroll_target(app, ui, r, art, false, Some(vresp.rect));
 
+    seek_line(app, ui, r, track.as_ref());
+    if app.mini.up_next && full.height() > r.height() {
+        up_next_list(app, ui, Rect::from_min_max(pos2(full.left(), r.bottom()), full.max));
+    }
+}
+
+/// The square mini player: full-bleed album cover with always-visible title/artists and
+/// seek line at the bottom; window controls and playback buttons reveal on hover or focus.
+pub fn square(app: &mut App, ui: &mut Ui, now: f64) {
+    let ctx = ui.ctx().clone();
+    let full = ctx.content_rect();
+    let side = full.width().min(full.height());
+    let r = Rect::from_min_size(full.min, vec2(full.width(), side));
+    if titlebar::drag_strip(ui, r, "mini-square").double_clicked() {
+        app.actions.push(Action::Mini(false));
+    }
+    ui.painter().rect_filled(full, 0.0, theme::panel(0.18));
+
+    let track = app.current().cloned();
+    let has_cover = track.is_some();
+    match &track {
+        Some(t) => {
+            cover(ui, "mini-square", r, t, 0.0);
+            let mid_y = (r.bottom() - 48.0).max(r.top());
+            let top_y = (r.bottom() - 104.0).max(r.top());
+            super::shell::vgradient(
+                ui.painter(),
+                Rect::from_min_max(pos2(r.left(), top_y), pos2(r.right(), mid_y)),
+                Color32::TRANSPARENT,
+                Color32::from_black_alpha(120),
+            );
+            super::shell::vgradient(
+                ui.painter(),
+                Rect::from_min_max(pos2(r.left(), mid_y), r.max),
+                Color32::from_black_alpha(120),
+                Color32::from_black_alpha(220),
+            );
+        }
+        None => {
+            icon_at(ui, r.center(), icon::MUSIC, 40.0, theme::text_faint());
+        }
+    }
+
+    let scope = ui.scope_id();
+    let btn_id = move |key: &str| scope.with(("mini-sq-btn", key));
+    let focused = ctx.memory(|m| m.focused()).is_some_and(|f| {
+        ["close", "full", "pin", "up-next", "prev", "play", "next", "like", "dislike", "vol"]
+            .iter()
+            .any(|k| btn_id(k) == f)
+    });
+    let over = ctx.input(|i| i.pointer.hover_pos()).is_some_and(|p| r.contains(p));
+    let reveal = theme::anim_bool(&ctx, "mini-sq-btns", over || focused, 0.14).clamp(0.0, 1.0);
+    if reveal > 0.001 {
+        let scrim = if has_cover {
+            Color32::from_black_alpha((125.0 * reveal) as u8)
+        } else {
+            theme::shade(0.14 * reveal)
+        };
+        ui.painter().rect_filled(r, 0.0, scrim);
+    }
+
+    let fg = if has_cover { Color32::WHITE } else { theme::text() };
+    let dim_fg = if has_cover { Color32::WHITE.gamma_multiply(0.78) } else { theme::text_dim() };
+
+    // Top-right window controls (fade in on hover/focus).
+    if reveal > 0.001 {
+        let mut bx = r.right() - 6.0;
+        let mut top_btn = |ui: &mut Ui, glyph: char, key: &str, name: &str, close: bool, on: bool| -> bool {
+            let b = Rect::from_min_size(pos2(bx - 28.0, r.top() + 6.0), Vec2::splat(28.0));
+            bx -= 30.0;
+            let resp = ui.interact(b, btn_id(key), Sense::click());
+            let resp = named(resp, name).on_hover_text(name).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let down = resp.is_pointer_button_down_on();
+            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+            if h > 0.0 {
+                let fill = if close {
+                    Color32::from_rgb(0xC4, 0x2B, 0x1C).gamma_multiply(h)
+                } else if has_cover {
+                    Color32::WHITE.gamma_multiply(if down { 0.24 } else { 0.16 } * h)
+                } else {
+                    theme::glass(if down { 0.16 } else { 0.10 } * h)
+                };
+                ui.painter().rect_filled(b, 6.0, fill.gamma_multiply(reveal));
+            }
+            let idle = if on { fg } else { dim_fg };
+            let color = theme::lerp_color(idle, if close { Color32::WHITE } else { fg }, h);
+            icon_at(ui, b.center(), glyph, if down { 13.0 } else { 14.0 }, color.gamma_multiply(reveal));
+            if resp.has_focus() {
+                ui.painter().rect_stroke(b.shrink(1.0), 6.0, egui::Stroke::new(1.5, fg), egui::StrokeKind::Inside);
+            }
+            resp.clicked() && (reveal > 0.4 || resp.has_focus())
+        };
+        if own_close_button() && top_btn(ui, icon::X, "close", crate::tr!("ui-close"), true, false) {
+            close_window(app, &ctx);
+        }
+        if top_btn(ui, icon::MAXIMIZE_2, "full", &crate::tr!("player-with-shortcut", action = crate::tr!("player-full-window"), key = "Ctrl+M"), false, false) {
+            app.actions.push(Action::Mini(false));
+        }
+        let pinned = app.mini.pinned;
+        if top_btn(ui, if pinned { icon::PIN } else { icon::PIN_OFF }, "pin", if pinned { crate::tr!("ui-unpin-window") } else { crate::tr!("settings-keep-on-top") }, false, pinned) {
+            app.mini.set_pinned(&ctx, !pinned);
+        }
+        let up_next = app.mini.up_next;
+        if top_btn(ui, icon::LIST_MUSIC, "up-next", crate::tr!("ui-up-next"), false, up_next) {
+            app.mini.set_up_next(&ctx, !up_next);
+        }
+    }
+
+    // Bottom title & artists (always visible).
+    let pad_x = 12.0;
+    let text_w = (r.width() - 2.0 * pad_x).max(20.0);
+    let title_y = r.bottom() - 47.0;
+    let artist_y = r.bottom() - 27.0;
+    let pill_w = track.as_ref().and_then(|t| super::nowplaying::quality_badge_width(app, ui, t)).map_or(0.0, |w| w + 6.0);
+    let (title, artists) = display_text(track.as_ref(), &mut app.mini.artist_buf);
+    let explicit = track.as_ref().is_some_and(|t| t.explicit);
+    let tr = widgets::title_at(ui, pos2(r.left() + pad_x, title_y), title, explicit, theme::semibold(14.5), fg, (text_w - pill_w).max(10.0));
+    if let Some(t) = &track {
+        named(ui.interact(tr, ui.scope_id().with("mini-sq-title"), Sense::hover()), &widgets::song_name(&t.title, t.explicit)).on_hover_text(&t.title);
+    }
+    text_at(ui, pos2(r.left() + pad_x, artist_y), artists, theme::regular(12.0), dim_fg, text_w);
+    if pill_w > 0.0 && let Some(t) = &track {
+        super::nowplaying::quality_badge_at(app, ui, pos2(tr.right() + 6.0, tr.center().y - 12.0), t, has_cover);
+    }
+
+    // Center transport & secondary row (fade in on hover/focus).
+    let mut vol_rect = None;
+    if reveal > 0.001 {
+        let enabled = track.is_some();
+        let mid_y = (r.top() + 36.0 + r.bottom() - 54.0) / 2.0;
+        let cy = mid_y - 14.0;
+        let cx = r.center().x;
+        let gap = (r.width() * 0.23).clamp(50.0, 74.0);
+        let round_btn = |ui: &mut Ui, c: Pos2, side: f32, glyph: char, gsize: f32, key: &str, name: &str| -> bool {
+            let b = Rect::from_center_size(c, Vec2::splat(side));
+            let resp = named(ui.interact(b, btn_id(key), Sense::click()), name)
+                .on_hover_text(name)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.12);
+            if h > 0.0 {
+                let fill = if has_cover { Color32::WHITE.gamma_multiply(0.16 * h * reveal) } else { theme::glass(0.12 * h * reveal) };
+                ui.painter().circle_filled(c, side / 2.0, fill);
+            }
+            if resp.has_focus() {
+                ui.painter().circle_stroke(c, side / 2.0 - 1.0, egui::Stroke::new(1.5, fg));
+            }
+            icon_at(ui, c, glyph, gsize, theme::lerp_color(dim_fg, fg, h).gamma_multiply(reveal));
+            resp.clicked() && (reveal > 0.4 || resp.has_focus())
+        };
+        if round_btn(ui, pos2(cx - gap, cy), 38.0, icon::SKIP_BACK, 20.0, "prev", crate::tr!("ui-previous")) && enabled {
+            app.prev();
+        }
+        if round_btn(ui, pos2(cx + gap, cy), 38.0, icon::SKIP_FORWARD, 20.0, "next", crate::tr!("ui-next")) && enabled {
+            app.next();
+        }
+        let playing = app.playing();
+        let pr = Rect::from_center_size(pos2(cx, cy), Vec2::splat(46.0));
+        let presp = named(ui.interact(pr, btn_id("play"), Sense::click()), if playing { crate::tr!("ui-pause") } else { crate::tr!("ui-play") })
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let ph = theme::anim_bool(&ctx, presp.id.with("h"), presp.hovered(), 0.15);
+        let scale = if presp.is_pointer_button_down_on() { 0.92 } else { 1.0 + 0.05 * ph };
+        ui.painter().circle_filled(pr.center(), 23.0 * scale, fg.gamma_multiply(reveal));
+        let glyph_col = if has_cover { Color32::BLACK } else { theme::on_text() };
+        play_glyph(app, ui, pr.center(), 1.15, glyph_col.gamma_multiply(reveal), now);
+        if presp.has_focus() {
+            ui.painter().circle_stroke(pr.center(), 24.0, egui::Stroke::new(1.5, fg));
+        }
+        if presp.clicked() && enabled && (reveal > 0.4 || presp.has_focus()) {
+            app.toggle();
+        }
+
+        // Secondary row: like, optional dislike, volume.
+        let sy = (cy + 42.0).min(r.bottom() - 68.0);
+        let show_dislike = app.rating_settings.player_button;
+        let sgap = 40.0;
+        let (lx, dx, vx) = if show_dislike {
+            (cx - sgap, Some(cx), cx + sgap)
+        } else {
+            (cx - sgap * 0.5, None, cx + sgap * 0.5)
+        };
+        if let Some(t) = &track {
+            let t = app.playing_track().cloned().unwrap_or_else(|| t.clone());
+            let liked = app.heard_liked();
+            let lpos = pos2(lx, sy);
+            let lresp = ui.interact(Rect::from_center_size(lpos, Vec2::splat(32.0)), btn_id("like"), Sense::click());
+            let name = if liked { crate::tr!("ui-unlike") } else { crate::tr!("ui-like") };
+            let lresp = named(lresp, name).on_hover_cursor(egui::CursorIcon::PointingHand);
+            let gesture = super::ratings::like_gesture(ui, &lresp, (), liked, None);
+            super::ratings::likes_tip(&lresp, &t.id, None, gesture.hint);
+            let lh = theme::anim_bool(&ctx, lresp.id.with("h"), lresp.hovered(), 0.15);
+            let pop = theme::anim_bool(&ctx, ("liked", &t.id), liked, 0.3);
+            let hfill = if has_cover { Color32::WHITE.gamma_multiply(0.16 * lh * reveal) } else { theme::glass(0.1 * lh * reveal) };
+            ui.painter().circle_filled(lpos, 16.0, hfill);
+            let size = RATING_ICON_SIZE * (1.0 + 0.25 * (pop * std::f32::consts::PI).sin());
+            let outline = theme::lerp_color(theme::lerp_color(dim_fg, fg, lh), theme::RED, pop).gamma_multiply(reveal);
+            super::ratings::unlike_heart(ui, lpos, size, pop, outline, theme::RED.gamma_multiply(reveal), gesture.progress);
+            if lresp.has_focus() {
+                ui.painter().circle_stroke(lpos, 15.0, egui::Stroke::new(1.5, fg));
+            }
+            if gesture.hint {
+                super::ratings::unlike_hint(ui, &lresp);
+            }
+            if gesture.activate && (reveal > 0.4 || lresp.has_focus()) && let Some(action) = app.heard_like_action(!liked) {
+                app.actions.push(action);
+            }
+            if let Some(dx) = dx {
+                let dpos = pos2(dx, sy);
+                let drect = Rect::from_center_size(dpos, Vec2::splat(32.0));
+                let disliked = app.heard_disliked();
+                let dname = if disliked { crate::tr!("ui-remove-dislike") } else { crate::tr!("ui-dislike-song") };
+                let dresp = named(ui.interact(drect, btn_id("dislike"), Sense::click()), dname)
+                    .on_hover_text(dname)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let dh = theme::anim_bool(&ctx, dresp.id.with("h"), dresp.hovered(), 0.15);
+                let dfill = if has_cover { Color32::WHITE.gamma_multiply(0.16 * dh * reveal) } else { theme::glass(0.1 * dh * reveal) };
+                ui.painter().circle_filled(dpos, 16.0, dfill);
+                let dcol = if disliked { theme::RED } else { theme::lerp_color(dim_fg, fg, dh) };
+                super::vector::dislike(ui, dpos, RATING_ICON_SIZE, disliked, dcol.gamma_multiply(reveal));
+                if dresp.has_focus() {
+                    ui.painter().circle_stroke(dpos, 15.0, egui::Stroke::new(1.5, fg));
+                }
+                if dresp.clicked() && (reveal > 0.4 || dresp.has_focus()) {
+                    app.actions.push(if disliked { Action::RemoveDislike(t.id.clone()) } else { Action::Dislike(t) });
+                }
+            }
+        }
+        let vol = app.audio.volume();
+        let vpos = pos2(vx, sy);
+        let vr = Rect::from_center_size(vpos, Vec2::splat(32.0));
+        vol_rect = Some(vr);
+        let pct = crate::tr!("player-volume-level", percent = (vol * 100.0).round());
+        let vresp = named(ui.interact(vr, btn_id("vol"), Sense::click()), crate::tr!("ui-mute"))
+            .on_hover_text(pct)
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let vh = theme::anim_bool(&ctx, vresp.id.with("h"), vresp.hovered(), 0.15);
+        let vfill = if has_cover { Color32::WHITE.gamma_multiply(0.16 * vh * reveal) } else { theme::glass(0.1 * vh * reveal) };
+        ui.painter().circle_filled(vpos, 16.0, vfill);
+        let vglyph = if vol == 0.0 { icon::VOLUME_X } else if vol < 0.5 { icon::VOLUME_1 } else { icon::VOLUME_2 };
+        icon_at(ui, vpos, vglyph, 17.0, theme::lerp_color(dim_fg, fg, vh).gamma_multiply(reveal));
+        if vresp.has_focus() {
+            ui.painter().circle_stroke(vpos, 15.0, egui::Stroke::new(1.5, fg));
+        }
+        if vresp.hovered() {
+            let scroll = super::autoscroll::wheel_y(ui);
+            if scroll != 0.0 {
+                app.audio.set_volume((vol + scroll * app.volume_per_px()).clamp(0.0, 1.0));
+            }
+        }
+        if vresp.clicked() && (reveal > 0.4 || vresp.has_focus()) {
+            toggle_mute(app, ui);
+        }
+    }
+
+    mini_scroll_target(app, ui, r, r, false, vol_rect);
     seek_line(app, ui, r, track.as_ref());
     if app.mini.up_next && full.height() > r.height() {
         up_next_list(app, ui, Rect::from_min_max(pos2(full.left(), r.bottom()), full.max));
@@ -3236,6 +3614,7 @@ fn card_seek(app: &mut App, ui: &mut Ui, line: Rect, track: Option<&crate::model
     let fill = Rect::from_min_size(bar.min, vec2(bar.width() * frac, thick));
     ui.painter().rect_filled(fill, thick / 2.0, if live { theme::RED } else { app.accent_color() });
     if !live {
+        super::playback::paint_segments(app, ui, bar, total, thick / 2.0);
         super::ab_loop::paint_loop(app, ui, bar, total, pos, thick / 2.0, theme::text());
         super::ab_loop::loop_menu(app, ui, &resp, bar, total, pos);
     }
@@ -3600,6 +3979,7 @@ fn seek_line(app: &mut App, ui: &mut Ui, r: Rect, track: Option<&crate::model::T
     }
     let frac = if total > 0.0 { pos / total } else { 0.0 };
     ui.painter().rect_filled(Rect::from_min_size(line.min, vec2(line.width() * frac, thick)), 0.0, app.accent_color());
+    super::playback::paint_segments(app, ui, line, total, 0.0);
     super::ab_loop::paint_loop(app, ui, line, total, pos, 0.0, theme::text());
     super::ab_loop::loop_menu(app, ui, &resp, line, total, pos);
     let at = |p: Pos2| ((p.x - r.left()) / r.width()).clamp(0.0, 1.0) * total;
@@ -4216,5 +4596,69 @@ mod tests {
         save_pill(&dir, false).unwrap();
         assert!(!pill_saved(&dir));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn square_layout_loads_saves_clamps_and_keeps_its_own_place() {
+        struct Store(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Store {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.to_owned(), value);
+            }
+            fn remove_string(&mut self, key: &str) {
+                self.0.remove(key);
+            }
+            fn flush(&mut self) {}
+        }
+
+        let default_m = Mini::load(|_| None);
+        assert_eq!(default_m.style, MiniLayout::Strip);
+        assert_eq!(MiniLayout::parse("square"), Some(MiniLayout::Square));
+        assert_eq!(MiniLayout::parse("strip"), Some(MiniLayout::Strip));
+        assert_eq!(MiniLayout::parse("other"), None);
+
+        let clamped_hi = clamp_square_size(Place { x: 10.0, y: 20.0, w: 600.0, h: 100.0, scale: 1.0, zoom: 1.0 });
+        assert_eq!((clamped_hi.w, clamped_hi.h), (SQUARE_MAX.x, SQUARE_MAX.y));
+        let clamped_lo = clamp_square_size(Place { x: 10.0, y: 20.0, w: 50.0, h: 90.0, scale: 1.0, zoom: 1.0 });
+        assert_eq!((clamped_lo.w, clamped_lo.h), (SQUARE_MIN.x, SQUARE_MIN.y));
+
+        let strip_p = Place { x: 100.0, y: 200.0, w: 400.0, h: SIZE.y, scale: 1.0, zoom: 1.0 };
+        let sq_p = Place { x: 300.0, y: 400.0, w: 300.0, h: 250.0, scale: 1.0, zoom: 1.0 };
+        let mut m = Mini::load(|k| match k {
+            "mini_layout" => Some("square".to_owned()),
+            "mini_window" => Some(serde_json::to_string(&strip_p).unwrap()),
+            SQUARE_KEY => Some(serde_json::to_string(&sq_p).unwrap()),
+            _ => None,
+        });
+        assert_eq!(m.style, MiniLayout::Square);
+        assert_eq!(m.place.map(|p| p.w), Some(400.0));
+        assert_eq!(m.square_place.map(|p| (p.x, p.w, p.h)), Some((300.0, 300.0, 300.0)));
+
+        let ctx = egui::Context::default();
+        let mut open_out = ctx.run_ui(at(Rect::from_min_size(pos2(300.0, 400.0), vec2(300.0, 300.0)), vec2(300.0, 300.0)), |ui| {
+            m.set_up_next(ui.ctx(), true);
+        });
+        open_out.textures_delta.clear();
+        let open_sizes: Vec<Vec2> = open_out
+            .viewport_output
+            .values()
+            .flat_map(|v| &v.commands)
+            .filter_map(|c| match c {
+                ViewportCommand::MinInnerSize(s) | ViewportCommand::MaxInnerSize(s) | ViewportCommand::InnerSize(s) => Some(*s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(open_sizes, [vec2(300.0, 300.0 + UP_NEXT_H); 3]);
+
+        let mut store = Store(Default::default());
+        m.save(&mut store);
+        assert_eq!(store.0["mini_layout"], "square");
+        let saved_strip: Place = serde_json::from_str(&store.0["mini_window"]).unwrap();
+        let saved_sq: Place = serde_json::from_str(&store.0[SQUARE_KEY]).unwrap();
+        assert_eq!((saved_strip.x, saved_strip.w, saved_strip.h), (100.0, 400.0, SIZE.y));
+        assert_eq!((saved_sq.x, saved_sq.w, saved_sq.h), (300.0, 300.0, 300.0));
     }
 }

@@ -1170,8 +1170,11 @@ pub struct App {
     hide_covers: bool,
     /// The time left in place of the song's length beside a running time (click the time).
     time_left: bool,
-    /// Skip the parts of music videos SponsorBlock marks as not music.
+    /// Skip the parts of songs and music videos SponsorBlock marks.
     sponsorblock: bool,
+    sponsorblock_all_tracks: bool,
+    sponsorblock_notify: bool,
+    sponsorblock_categories: crate::sponsorblock::Categories,
     /// Play consecutive songs without a pause between them (Settings › Playback).
     gapless: bool,
     /// Crossfade between songs, and over how many seconds.
@@ -2060,6 +2063,9 @@ impl App {
             hide_covers: get("hide_covers").is_some_and(|v| v == "1"),
             time_left: get("time_left").is_some_and(|v| v == "1"),
             sponsorblock: get("sponsorblock").is_some_and(|v| v == "1"),
+            sponsorblock_all_tracks: get("sponsorblock_all_tracks").is_none_or(|v| v == "1"),
+            sponsorblock_notify: get("sponsorblock_notify").is_none_or(|v| v == "1"),
+            sponsorblock_categories: get("sponsorblock_categories").map(|v| crate::sponsorblock::Categories::from_setting(&v)).unwrap_or_default(),
             gapless: get("gapless").is_none_or(|v| v == "1"),
             crossfade: get("crossfade").is_some_and(|v| v == "1"),
             handoff: false,
@@ -3376,8 +3382,15 @@ impl eframe::App for App {
         if layout != mini::Layout::Full {
             shell::background(self, ui, screen, now);
             if layout == mini::Layout::Mini {
-                mini::strip(self, ui, now);
-                titlebar::resize_sides(&ctx);
+                if self.mini.square_now() {
+                    mini::square(self, ui, now);
+                    if !self.mini.up_next_open() {
+                        titlebar::resize_edges(&ctx);
+                    }
+                } else {
+                    mini::strip(self, ui, now);
+                    titlebar::resize_sides(&ctx);
+                }
                 // "Sign in to like songs" and such: shown here too, not timed out unseen.
                 shell::toast(self, &ctx);
                 self.mini.fade_in(&ctx, now, shell::base_color(self));
@@ -4029,6 +4042,9 @@ impl App {
         storage.set_string("hide_covers", b(self.hide_covers));
         storage.set_string("time_left", b(self.time_left));
         storage.set_string("sponsorblock", b(self.sponsorblock));
+        storage.set_string("sponsorblock_all_tracks", b(self.sponsorblock_all_tracks));
+        storage.set_string("sponsorblock_notify", b(self.sponsorblock_notify));
+        storage.set_string("sponsorblock_categories", self.sponsorblock_categories.to_setting());
         storage.set_string("download_liked", b(self.download_liked));
         storage.set_string("keep_downloaded_playlists", b(self.keep_downloaded_playlists));
         storage.set_string("kept_cleanup", b(crate::downloads::cleanup()));

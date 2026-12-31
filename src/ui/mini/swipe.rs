@@ -186,7 +186,8 @@ impl super::Mini {
     /// (the whole gesture, its momentum too).
     pub(super) fn swipe_bounds(&self, window: Rect) -> Rect {
         if self.up_next && !super::pill_now() && !super::video_active() {
-            Rect::from_min_size(window.min, vec2(window.width(), window.height().min(super::SIZE.y)))
+            let h = if self.square_now() { window.width() } else { super::SIZE.y };
+            Rect::from_min_size(window.min, vec2(window.width(), window.height().min(h)))
         } else {
             window
         }

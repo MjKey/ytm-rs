@@ -2519,6 +2519,7 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     } else {
         ui.painter().rect_filled(filled, progress_r, progress_color);
     }
+    super::playback::paint_segments_within(app, ui, line, total, progress_r, corners.map(|r| (full, r)));
     super::ab_loop::paint_loop_within(app, ui, line, total, pos, progress_r, theme::text(), corners.map(|r| (full, r)));
     if let Some(heat) = &heat {
         // Over the page and now playing, as the knob (drawn after it, on top).
