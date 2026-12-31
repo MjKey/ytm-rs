@@ -298,7 +298,21 @@ settings-home-music-videos-desc = Включать полки с клипами 
 settings-widescreen-home-videos = Широкие миниатюры на главной
 settings-widescreen-home-videos-desc = Показывать клипы на главной в формате 16:9, а не обрезать их до квадрата.
 settings-skip-non-music-parts = Пропускать фрагменты без музыки
-settings-skip-non-music-parts-desc = Пропускает разговоры, сценки и рекламные вставки, отмеченные сообществом SponsorBlock. В альбомных версиях таких фрагментов нет.
+settings-skip-non-music-parts-desc = Пропускает разговоры, сценки, вступления, концовки и рекламные вставки, отмеченные сообществом SponsorBlock.
+settings-sponsorblock = SponsorBlock
+settings-sponsorblock-all-tracks = Проверять все треки (включая аудио)
+settings-sponsorblock-all-tracks-desc = Запрашивать SponsorBlock не только для клипов, но и для обычных аудио-треков. Проверка длительности защищает от пропуска не той версии трека.
+settings-sponsorblock-notify = Показывать уведомление при пропуске
+settings-sponsorblock-notify-desc = Кратко показывать, какая категория SponsorBlock была пропущена.
+settings-sponsorblock-cat-music-offtopic = Не музыка (разговоры, сценки)
+settings-sponsorblock-cat-intro = Вступление (интро)
+settings-sponsorblock-cat-outro = Концовка (аутро / титры)
+settings-sponsorblock-cat-sponsor = Спонсорская вставка
+settings-sponsorblock-cat-selfpromo = Самореклама
+settings-sponsorblock-cat-interaction = Призыв к подписке / лайкам
+settings-sponsorblock-cat-filler = Отступления / болтовня (филлер)
+settings-sponsorblock-cat-preview = Превью / пересказ
+sponsorblock-skipped = SponsorBlock пропустил: { $category }
 
 ## Lyrics
 
@@ -448,6 +462,10 @@ settings-pill-mini-player-desc-needs-opengl = Экспериментальная
 settings-mini-player = Мини-плеер
 settings-auto-mini-player = Переключаться на мини-плеер при потере фокуса
 settings-auto-mini-player-desc = Когда вы переходите в другое приложение, окно становится мини-плеером. Возврат в Aeri возвращает полное окно; щелчок по мини-плееру оставляет его.
+settings-mini-layout = Вид мини-плеера
+settings-mini-layout-desc = Выберите между плоским горизонтальным мини-плеером и квадратной карточкой с обложкой. Действует при выключенной капсуле.
+settings-mini-layout-strip = Горизонтальный
+settings-mini-layout-square = Квадратный
 settings-pill-mini-player = Мини-плеер в форме капсулы
 settings-mini-autohide = Скрывать управление само
 settings-mini-swipe = Смахнуть в угол

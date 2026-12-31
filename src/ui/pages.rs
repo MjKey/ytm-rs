@@ -3218,6 +3218,7 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
     match tab {
         SettingsTab::Playback => {
             settings_playback(app, ui);
+            settings_sponsorblock(app, ui);
             settings_tempo(app, ui);
             settings_remembered(app, ui);
             settings_sources(app, ui);
@@ -3980,6 +3981,42 @@ fn settings_sound(app: &mut App, ui: &mut Ui) {
     });
 }
 
+/// Settings › Playback › SponsorBlock.
+fn settings_sponsorblock(app: &mut App, ui: &mut Ui) {
+    settings_section(ui, tr!("settings-sponsorblock"), None, None, |ui| {
+        setting_row(ui, tr!("settings-skip-non-music-parts"), Some(tr!("settings-skip-non-music-parts-desc")), |ui| {
+            if toggle(ui, &mut app.sponsorblock, tr!("settings-skip-non-music-parts")).changed() {
+                app.request_segments();
+            }
+        });
+        if app.sponsorblock {
+            divider(ui);
+            setting_row(ui, tr!("settings-sponsorblock-all-tracks"), Some(tr!("settings-sponsorblock-all-tracks-desc")), |ui| {
+                if toggle(ui, &mut app.sponsorblock_all_tracks, tr!("settings-sponsorblock-all-tracks")).changed() {
+                    app.request_segments();
+                }
+            });
+            divider(ui);
+            setting_row(ui, tr!("settings-sponsorblock-notify"), Some(tr!("settings-sponsorblock-notify-desc")), |ui| {
+                toggle(ui, &mut app.sponsorblock_notify, tr!("settings-sponsorblock-notify"));
+            });
+            for cat in crate::sponsorblock::Category::ALL {
+                divider(ui);
+                let label = cat.label();
+                let mut on = app.sponsorblock_categories.contains(cat);
+                setting_row(ui, label, None, |ui| {
+                    if toggle(ui, &mut on, label).changed() {
+                        app.sponsorblock_categories.set(cat, on);
+                    }
+                    ui.add_space(10.0);
+                    let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 4.5, cat.color());
+                });
+            }
+        }
+    });
+}
+
 /// Settings › Music videos.
 fn settings_videos(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-music-videos"), None, None, |ui| {
@@ -4033,12 +4070,6 @@ fn settings_videos(app: &mut App, ui: &mut Ui) {
                     app.home_video_widescreen = on;
                 }
             });
-        });
-        divider(ui);
-        setting_row(ui, tr!("settings-skip-non-music-parts"), Some(tr!("settings-skip-non-music-parts-desc")), |ui| {
-            if toggle(ui, &mut app.sponsorblock, tr!("settings-skip-non-music-parts")).changed() {
-                app.request_segments();
-            }
         });
     });
 }
@@ -5234,6 +5265,27 @@ fn settings_mini(app: &mut App, ui: &mut Ui) {
     settings_section(ui, tr!("settings-mini-player"), None, None, |ui| {
         setting_row(ui, tr!("settings-auto-mini-player"), Some(tr!("settings-auto-mini-player-desc")), |ui| {
             toggle(ui, &mut app.auto_mini_on_focus_loss, tr!("settings-auto-mini-player"));
+        });
+        divider(ui);
+        ui.add_enabled_ui(!(opengl && app.pill_saved), |ui| {
+            use super::mini::MiniLayout;
+            let layout_label = |l: MiniLayout| match l {
+                MiniLayout::Strip => tr!("settings-mini-layout-strip"),
+                MiniLayout::Square => tr!("settings-mini-layout-square"),
+            };
+            let current = app.mini.style;
+            setting_row(ui, tr!("settings-mini-layout"), Some(tr!("settings-mini-layout-desc")), |ui| {
+                let btn = dropdown_button(ui, layout_label(current), 170.0, tr!("settings-mini-layout"));
+                widgets::menu_popup(&btn).show(|ui| {
+                    widgets::menu_body(ui, 170.0);
+                    for layout in MiniLayout::ALL {
+                        if option_row(ui, layout_label(layout), layout == current).clicked() {
+                            app.mini.style = layout;
+                            ui.close();
+                        }
+                    }
+                });
+            });
         });
         divider(ui);
         ui.add_enabled_ui(opengl, |ui| {

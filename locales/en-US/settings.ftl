@@ -303,7 +303,21 @@ settings-home-music-videos-desc = Include music video shelves and videos in your
 settings-widescreen-home-videos = Widescreen thumbnails on Home
 settings-widescreen-home-videos-desc = Show music videos on Home in 16:9 widescreen instead of cropping them into squares.
 settings-skip-non-music-parts = Skip non-music parts
-settings-skip-non-music-parts-desc = Jump over talking, skits and sponsor breaks in music videos, as marked by the SponsorBlock community. Album songs don't have any.
+settings-skip-non-music-parts-desc = Jump over talking, skits, intros, outros and sponsor breaks marked by the SponsorBlock community.
+settings-sponsorblock = SponsorBlock
+settings-sponsorblock-all-tracks = Check all tracks (including audio)
+settings-sponsorblock-all-tracks-desc = Query SponsorBlock for regular audio tracks as well as music videos. Duration matching protects against skipping wrong cuts.
+settings-sponsorblock-notify = Show notification when skipping
+settings-sponsorblock-notify-desc = Briefly show which SponsorBlock category was skipped.
+settings-sponsorblock-cat-music-offtopic = Non-music section (talking, skits)
+settings-sponsorblock-cat-intro = Intro
+settings-sponsorblock-cat-outro = Outro / end credits
+settings-sponsorblock-cat-sponsor = Sponsor
+settings-sponsorblock-cat-selfpromo = Unpaid / self-promotion
+settings-sponsorblock-cat-interaction = Interaction reminder
+settings-sponsorblock-cat-filler = Filler / off-topic tangents
+settings-sponsorblock-cat-preview = Preview / recap
+sponsorblock-skipped = SponsorBlock skipped: { $category }
 
 ## Lyrics
 
@@ -458,6 +472,10 @@ settings-pill-mini-player-desc-needs-opengl = Experimental. A small pill that sh
 settings-mini-player = Mini player
 settings-auto-mini-player = Switch to mini player when unfocused
 settings-auto-mini-player-desc = When you switch to another app, the window becomes the mini player. Coming back to Aeri brings back the full window; clicking the mini player keeps it.
+settings-mini-layout = Mini player layout
+settings-mini-layout-desc = Choose between the flat horizontal strip and a square album-cover card. Applies when the pill mini player is off.
+settings-mini-layout-strip = Horizontal strip
+settings-mini-layout-square = Square
 settings-pill-mini-player = Pill mini player
 settings-mini-autohide = Auto-hide controls
 settings-mini-scroll-action = Scroll action

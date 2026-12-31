@@ -1228,6 +1228,7 @@ fn fullscreen_progress(app: &mut App, ui: &mut Ui, screen: Rect, px: f32) {
     } else if total > 0.0 {
         let filled = Rect::from_min_size(r.min, vec2(r.width() * pos / total, r.height()));
         ui.painter().rect_filled(filled, bar_r, theme::with_alpha(Color32::WHITE, 0.32));
+        super::playback::paint_segments(app, ui, r, total, bar_r);
         super::ab_loop::paint_loop(app, ui, r, total, pos, bar_r, Color32::WHITE);
         super::ab_loop::loop_menu(app, ui, &resp, r, total, pos);
         let font = theme::semibold((px * 0.55).clamp(10.0, 14.0));
@@ -1831,6 +1832,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             ui.painter().rect_filled(line, 2.0, theme::with_alpha(Color32::WHITE, 0.25));
             if total > 0.0 {
                 ui.painter().rect_filled(Rect::from_min_size(line.min, vec2(line.width() * pos / total, 4.0)), 2.0, Color32::WHITE);
+                super::playback::paint_segments(app, ui, line, total, 2.0);
                 super::ab_loop::paint_loop(app, ui, line, total, pos, 2.0, Color32::WHITE);
                 super::ab_loop::loop_menu(app, ui, &seek, line, total, pos);
                 if seek.clicked()
@@ -2178,6 +2180,7 @@ fn seek_line(app: &mut App, ui: &mut Ui, hit: Rect, id: egui::Id, (pos, total): 
         let tall = Rect::from_center_size(track_r.center(), vec2(track_r.width(), WAVE_H * grown));
         widgets::paint_wave(ui.painter(), wave, tall, egui::Align::Center, filled.right(), (fill, theme::with_alpha(Color32::WHITE, 0.35)), grown);
     }
+    super::playback::paint_segments(app, ui, track_r, total, thick / 2.0);
     super::ab_loop::paint_loop(app, ui, track_r, total, pos, thick / 2.0, Color32::WHITE);
     super::ab_loop::loop_menu(app, ui, &seek, track_r, total, pos);
     if lit > 0.0 && total > 0.0 {
